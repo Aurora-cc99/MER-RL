@@ -24,8 +24,6 @@
   &nbsp;·&nbsp;
   <a href="#3-run">Run</a>
   &nbsp;·&nbsp;
-  <a href="#4-training">Training</a>
-  &nbsp;·&nbsp;
   <a href="#repository-layout">Repository Layout</a>
 </p>
 
@@ -45,14 +43,14 @@ MER-RL couples dual-channel facial motion evidence, token-masked causal reasonin
 
 Under the token-level causal mask $\mathbf{M}_{\mathrm{causal}}$, each HIP layer attends only to its immediate predecessor and the AU evidence admitted by preceding gates, serializing five structured JSON blocks inside `<think>...</think>` followed by four verifiable decision fields inside `<answer>...</answer>`:
 
-| HIP Layer | JSON Block | Core Responsibility | Admitted Prefix Evidence ($\mathcal{X}_l$) | Key Operators & Verifiers |
-| :--- | :--- | :--- | :--- | :--- |
-| **L1** | `perception` | Serialize 29-ROI motion trend, energy, coherence, and sub-gate negative evidence | Instruction + all static/dynamic tokens | Eq. (1) motion credibility $\kappa_a > \tau_{\mathrm{obs}}$ ($\mathcal{A}_m$); Eq. (A.5) ROI quantizers |
-| **L2** | `mapping` | Gate candidate AUs by direction fit, magnitude, and coherence; check bilateral symmetry; score $\mathrm{Sup}(e)$ | Instruction + evidence restricted to $\mathcal{A}_m$ | Eq. (2) strength $w_a$; Eq. (3) salience-weighted support $\mathrm{Sup}(e)$; perception-to-mapping verifier |
-| **L3** | `causal` | Anchor-gated coarse routing, fine routing $e_{\mathrm{route}}$, margin tiering, and sample-adapted DAG path selection | Instruction + evidence restricted to $\hat{\mathcal{A}}$ | Eq. (5) adapted DAG $W_{u,v}$ & optimal path $P$; Eq. (A.7) NOTEARS $h(W)$; routing consistency verifier |
-| **L4** | `counterfactual` | Adjudicate top-3 hypotheses via sufficiency, mutual exclusion, path deletion, and counterfactual token masking | Instruction + evidence restricted to $\hat{\mathcal{A}}$ (minus $\mathcal{T}(a)$ under $\mathbf{M}^{(a)}_{\mathrm{cfi}}$) | Eq. (6) drop $\Delta_a$; Eq. (A.9) $S_{\mathrm{auth}}$; Eq. (7) $S_{\mathrm{CoT}}$ & gate $z_{\mathrm{acc}}$; counterfactual verifier |
-| **L5** | `meta_cognition` | Match expressed AUs against canonical emotion prototype and calibrate final confidence | Instruction + evidence restricted to $\hat{\mathcal{A}}$ | Prototype Jaccard $S_{\mathrm{proto}}$; Eq. (8) convex confidence fusion $S_{\mathrm{conf}}$ |
-| **Answer** | `<answer>` | Emit `emotion`, `suppression_confidence`, `causally_necessary_AUs`, and `confidence_final` | Instruction + evidence restricted to $\hat{\mathcal{A}}$ | Appendix C.6 JSON Schema ($b_1\dots b_5$); $\mathcal{R}_{\mathrm{acc}}$ & $\mathcal{R}_{AU}$ |
+| HIP Layer | JSON Block | Core Responsibility | Admitted Prefix Evidence ($\mathcal{X}_l$) |
+| :--- | :--- | :--- | :--- |
+| **L1** | `perception` | Serialize 29-ROI motion trend, energy, coherence, and sub-gate negative evidence | Instruction + all static/dynamic tokens |
+| **L2** | `mapping` | Gate candidate AUs by direction fit, magnitude, and coherence; check bilateral symmetry; score $\mathrm{Sup}(e)$ | Instruction + evidence restricted to $\mathcal{A}_m$ |
+| **L3** | `causal` | Anchor-gated coarse routing, fine routing $e_{\mathrm{route}}$, margin tiering, and sample-adapted DAG path selection | Instruction + evidence restricted to $\hat{\mathcal{A}}$ |
+| **L4** | `counterfactual` | Adjudicate top-3 hypotheses via sufficiency, mutual exclusion, path deletion, and counterfactual token masking | Instruction + evidence restricted to $\hat{\mathcal{A}}$ (minus $\mathcal{T}(a)$ under $\mathbf{M}^{(a)}_{\mathrm{cfi}}$) |
+| **L5** | `meta_cognition` | Match expressed AUs against canonical emotion prototype and calibrate final confidence | Instruction + evidence restricted to $\hat{\mathcal{A}}$ |
+| **Answer** | `<answer>` | Emit `emotion`, `suppression_confidence`, `causally_necessary_AUs`, and `confidence_final` | Instruction + evidence restricted to $\hat{\mathcal{A}}$ |
 
 ## Models
 
@@ -82,12 +80,12 @@ Full three-stage training (`SFT -> RPGPO -> CGPR`) with `Qwen3-VL-8B` in `bfloat
 
 MER-RL organizes public micro-expression benchmarks into structured ME-ECIS causal instruction instances under strict fold isolation (held-out LOSO subjects, held-out LODO datasets, and DFME-Test-A/B never enter SFT, RPGPO, CGPR, or MAUMG prior estimation):
 
-| Key | Benchmark | Subjects / Samples | Resolution | Protocol & Evaluated Tasks | Access |
-| --- | --- | --- | --- | --- | --- |
-| `casme2` | CASME II | 35 subj / 255 clips | 640×480 | LOSO (3-class & 5-class MER, LODO/Unseen 12-AU, ME-VQA) | <http://casme.psych.ac.cn/casme/e2> |
-| `casme3` | CAS(ME)³ (Part A) | 100 subj / 943 clips | 1280×720 | LOSO (3-class & 6-class MER, LODO/Unseen 12-AU, ME-VQA) | <http://casme.psych.ac.cn/casme/e4> |
-| `dfme` | DFME (Train / Test-A / Test-B) | 72 subj / 1,856 train (1,118 7-cls) + 474 Test-A + 299 Test-B | 1024×768 | Cross-domain Train → Test-A & Test-B (7-class MER, 12-AU, ME-VQA) | Official DFME / MEGC challenge portal |
-| `4dme` | 4DME | 65 subj / 267 clips | 1280×720 | LOSO (5-class MER, LODO/Unseen 12-AU, ME-VQA) | <https://ieeexplore.ieee.org/document/9796028> |
+| Key | Benchmark | Subjects / Samples | Resolution | Access |
+| --- | --- | --- | --- | --- |
+| `casme2` | CASME II | 35 subj / 255 clips | 640×480 | <http://casme.psych.ac.cn/casme/e2> |
+| `casme3` | CAS(ME)³ (Part A) | 100 subj / 943 clips | 1280×720 | <http://casme.psych.ac.cn/casme/e4> |
+| `dfme` | DFME (Train / Test-A / Test-B) | 72 subj / 1,856 train (1,118 7-cls) + 474 Test-A + 299 Test-B | 1024×768 | Official DFME / MEGC challenge portal |
+| `4dme` | 4DME | 65 subj / 267 clips | 1280×720 | <https://ieeexplore.ieee.org/document/9796028> |
 
 AU detection uniformly evaluates the **12 core AUs**: `AU1`, `AU2`, `AU4`, `AU5`, `AU6`, `AU7`, `AU9`, `AU10`, `AU12`, `AU14`, `AU15`, and `AU17`.
 
@@ -120,29 +118,6 @@ python -m merrl.cli.main eval --predictions path/to/predictions.jsonl --output r
 
 # synthesize and schema-verify a five-layer HIP causal chain
 python -m merrl.cli.main demo-chain --emotion disgust
-```
-
-## 4. Training
-
-MER-RL trains sequentially in three stages on the fold-isolated ME-ECIS instruction corpus:
-1. **Stage 1 — Token-Masked SFT (`scripts/sft_launcher.py`):** freezes the MLLM backbone and jointly trains `Expert-Graph`, `Expert-Description`, multimodal prefix projectors, sample-adapted DAG projections, and rank-64 LoRA adapters for 10 epochs under $\mathbf{M}_{\mathrm{causal}}$.
-2. **Stage 2 — RPGPO Alignment (`scripts/rpgpo_launcher.py`):** samples $G=4$ rollouts per prompt under $\mathbf{M}_{\mathrm{causal}}$ for 600 steps (rank-16 LoRA) across three scheduled reward phases: format stabilization (steps 0–100), AU anchoring (steps 100–320), and causal reinforcement (steps 320–600).
-3. **Stage 3 — Cross-Group Preference Refinement (`scripts/rpgpo_launcher.py`):** pairs verified ($z_{\mathrm{acc}}=1$) and rejected trajectories mined across rollout groups—prioritizing shared-anchor clusters—for 400 refinement steps.
-
-```bash
-# 0. build fold-isolated ME-ECIS Q-T-A JSONL records
-python scripts/build_me_ecis.py --output path/to/me_ecis_train.jsonl
-
-# 1. Stage-1 Token-Masked SFT
-python scripts/sft_launcher.py --ecis-jsonl path/to/me_ecis_train.jsonl --backbone Qwen3-VL-8B --output runs/sft_fold01
-
-# 2. Stage-2 RPGPO + Stage-3 CGPR
-python scripts/rpgpo_launcher.py --ecis-jsonl path/to/me_ecis_train.jsonl --sft-checkpoint runs/sft_fold01 --output runs/merrl_aligned_fold01
-
-# 3. Fold-isolated LOSO / LODO / DFME evaluation sweeps
-python scripts/loso_launcher.py --protocol loso --dataset casme3 --task-classes 3class --output runs/loso_casme3
-python scripts/loso_launcher.py --protocol lodo --lodo-datasets casme2,casme3,4dme --output runs/lodo_12au
-python scripts/loso_launcher.py --protocol dfme --task-classes 7class --output runs/dfme_eval
 ```
 
 ## Repository Layout
