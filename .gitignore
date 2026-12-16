@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+.env
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Model weights (too large for git; configure local paths via configs/mer_rl.yaml or env)
+Weights/
+weights/
+
+# Raw datasets and preprocessed runtime data (gated / generated locally)
+dataset/
+datasets/
+pre_datasets/
+pre_datasets_crop/
+ME-ECIS/
+Q-T-A/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Checkpoints, outputs, and caches
+runs/
+cache/
+engine_ckpt/
+
+# dlib landmark predictor and binary assets
+assets/
+*.dat
+
+# Third-party optical-flow & depth checkpoints (download separately; see README)
+third_party/MELLM-main/MELLM_pipeline/ckpt/*.pth
+third_party/MELLM-main/MELLM_pipeline/weights/*
+third_party/MELLM-main/MELLM_pipeline/thirdparty/DepthAnythingV2/depth_anything_v2/*.pth
+
+# Logs and temporary files
+*.log
+*.tmp

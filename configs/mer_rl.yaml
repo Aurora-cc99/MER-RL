@@ -1,0 +1,214 @@
+# MER-RL Unified Runtime, Evidence Engine, HIP, SFT, RPGPO & CGPR Configuration
+# NOTE: All local filesystem paths are intentionally left empty ("") for public release.
+# Populate them locally or override via MERRL_<SECTION>__<FIELD> environment variables.
+
+paths:
+  dataset_root: ""
+  flow_root: ""
+  face_crop_root: ""
+  ecis_root: ""
+  weights_root: ""
+  runs_root: ""
+  cache_root: ""
+  dlib_predictor: ""
+  meflownet_ckpt: ""
+  depth_anything_ckpt: ""
+  openface_weights_dir: ""
+  dataset_frame_rel:
+    casme2: ""
+    samm: ""
+    casme3: ""
+    dfme_train: ""
+    dfme_test_a: ""
+    dfme_test_b: ""
+    4dme: ""
+  dataset_label_rel:
+    casme2: ""
+    samm: ""
+    casme3: ""
+    dfme_train: ""
+    dfme_test_a: ""
+    dfme_test_b: ""
+    4dme: ""
+
+evidence:
+  n_roi: 29
+  n_au: 19
+  n_core_au: 12
+  n_keyframes: 8
+  crop_size: 64
+  feature_dim: 256
+  dynamic_feature_dim: 128
+  mha_heads: 4
+  gcn_layers: 2
+  temporal_kernel_s: 3
+  gamma_fuse: 0.5
+  tau_obs: 0.05
+  mag_gate_px: 0.15
+  mag_micro_px: 0.30
+  mag_macro_px: 0.80
+  coh_low: 0.35
+  coh_high: 0.65
+  dir_fit_deg: 35.0
+  dir_partial_deg: 70.0
+  flow_estimator: "meflownet"
+  flow_loss_weights:
+    omega_trend: 1.0
+    omega_energy: 1.0
+    omega_cons: 1.0
+    lambda_trend_cls: 0.5
+    lambda_theta_cos: 0.5
+    temp_mag: 0.25
+
+maumg:
+  tau_anc: 0.30
+  tau_ctx: 0.10
+  s_anchor: 3.0
+  s_ctx: 1.0
+  s_noise: 0.1
+  tau_c_gate: 0.40
+  symmetry_threshold: 0.65
+  fold_isolated: true
+
+hip:
+  dag_proj_dim: 128
+  tau_h: 0.10
+  tau_l: 0.05
+  tau_w: 0.40
+  tau_suf: 0.50
+  tau_auth: 0.45
+  tau_cfi: 0.05
+  tau_p_to_m: 0.60
+  authenticity_weights: [0.3333333333, 0.3333333333, 0.3333333333, 0.10]
+  credibility_weights: [0.40, 0.20, 0.30, 0.10]
+  confidence_weights: [0.30, 0.30, 0.20, 0.20]
+  cfi_intervention: "anchor_zeroing"
+  enforce_token_causal_mask: true
+
+sft:
+  backbone: "Qwen3-VL-8B"
+  lora_r: 64
+  lora_r_low_mem: 32
+  lora_alpha: 128
+  lora_dropout: 0.05
+  target_modules:
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+    - "gate_proj"
+    - "up_proj"
+    - "down_proj"
+  learning_rate: 0.0001
+  min_learning_rate: 0.000001
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  weight_decay: 0.01
+  warmup_ratio: 0.03
+  per_device_batch_size: 4
+  grad_accum_steps: 4
+  effective_batch_size: 16
+  bf16: true
+  gradient_checkpointing: true
+  max_seq_length: 2048
+  epochs: 10
+  grad_clip: 1.0
+  lambda_struct: 0.5
+  enable_lm_loss: true
+  enable_au_loss: true
+  enable_emo_loss: true
+  enable_flow_loss: true
+  enable_causal_loss: true
+
+reward:
+  lambda_f: 0.70
+  lambda_c: 0.30
+  lambda_anc: 0.20
+  lambda_rival: 0.15
+  tau_p_to_m: 0.60
+  tau_cfi: 0.05
+  min_response_chars: 120
+  max_response_chars: 8192
+  total_steps: 600
+  transition_1: [85, 115]
+  transition_2: [305, 335]
+  phase_1_weights:
+    alpha_au: 0.05
+    alpha_acc: 0.40
+    alpha_fmt: 0.45
+    alpha_cau: 0.10
+  phase_2_weights:
+    alpha_au: 0.50
+    alpha_acc: 0.20
+    alpha_fmt: 0.10
+    alpha_cau: 0.20
+  phase_3_weights:
+    alpha_au: 0.25
+    alpha_acc: 0.20
+    alpha_fmt: 0.05
+    alpha_cau: 0.50
+  enable_au_reward: true
+  enable_acc_reward: true
+  enable_fmt_reward: true
+  enable_causal_reward: true
+
+rpgpo:
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  group_size: 4
+  eps_clip: 0.20
+  beta_kl: 0.01
+  beta_pref: 0.10
+  gamma_leak: 0.25
+  learning_rate: 0.000005
+  prompts_per_batch: 8
+  total_steps: 600
+  ppo_epochs: 2
+  temperature: 0.70
+  grad_clip: 1.0
+  format_stabilization_steps: 100
+  stage_wise_preference: true
+
+cgpr:
+  enabled: true
+  learning_rate: 0.000002
+  pairs_per_batch: 16
+  beta_pref: 0.10
+  gamma_m: 0.15
+  total_steps: 400
+  prioritize_shared_anchors: true
+  grad_clip: 1.0
+
+llm:
+  backbone: "Qwen3-VL-8B"
+  backend: "local"
+  dtype: "bfloat16"
+  quantization: "none"
+  device_map: "auto"
+  max_new_tokens: 2048
+  temperature_infer: 0.20
+  temperature_train: 0.70
+  timeout: 600
+  retries: 3
+  fallback_to_api: false
+
+evaluation:
+  protocol: "loso"
+  core_12_aus:
+    - "AU1"
+    - "AU2"
+    - "AU4"
+    - "AU5"
+    - "AU6"
+    - "AU7"
+    - "AU9"
+    - "AU10"
+    - "AU12"
+    - "AU14"
+    - "AU15"
+    - "AU17"
+  bleu_max_n: 4
+  rouge_l_beta: 1.0
+
+seed: 20260824
