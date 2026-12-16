@@ -84,7 +84,7 @@ MER-RL organizes public micro-expression benchmarks into structured ME-ECIS caus
 | --- | --- | --- | --- | --- |
 | `casme2` | CASME II | 35 subj / 255 clips | 640×480 | <http://casme.psych.ac.cn/casme/e2> |
 | `casme3` | CAS(ME)³ (Part A) | 100 subj / 943 clips | 1280×720 | <http://casme.psych.ac.cn/casme/e4> |
-| `dfme` | DFME (Train / Test-A / Test-B) | 72 subj / 1,856 train (1,118 7-cls) + 474 Test-A + 299 Test-B | 1024×768 | Official DFME / MEGC challenge portal |
+| `dfme` | DFME (Train / Test-A / Test-B) | 72 subj / 1,856 train (1,118 7-cls) + 474 Test-A + 299 Test-B | 1024×768 | <https://mea-lab-421.github.io/> |
 | `4dme` | 4DME | 65 subj / 267 clips | 1280×720 | <https://ieeexplore.ieee.org/document/9796028> |
 
 AU detection uniformly evaluates the **12 core AUs**: `AU1`, `AU2`, `AU4`, `AU5`, `AU6`, `AU7`, `AU9`, `AU10`, `AU12`, `AU14`, `AU15`, and `AU17`.
