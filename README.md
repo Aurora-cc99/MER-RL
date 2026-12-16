@@ -37,8 +37,8 @@ Generative micro-expression understanding (**MEU**) requires attributing subtle,
 
 MER-RL couples dual-channel facial motion evidence, token-masked causal reasoning, and stage-wise policy alignment:
 
-- **Dual-Channel Evidence & ME-ECIS:** pairs two-phase (`onset→apex`, `apex→offset`) 29-ROI optical-flow motion descriptors (**Expert-Description**) with FACS-routed spatio-temporal AU tokens (**Expert-Graph**) over structured Q-T-A causal instructions.
-- **Token-Masked Five-Layer HIP:** enforces strict layerwise visibility (`P → M → C → CF&MHV → MC`) via $\mathbf{M}_{\mathrm{causal}}$ during both training and inference, auditing AU necessity via fold-isolated MAUMG priors and counterfactual token masking ($\mathbf{M}^{(a)}_{\mathrm{cfi}}$).
+- **Dual-Channel Evidence & ME-ECIS:** pairs 29-ROI optical-flow motion descriptors (**Expert-Description**) with FACS-routed spatio-temporal AU tokens (**Expert-Graph**) over structured Q-T-A causal instructions.
+- **Token-Masked Five-Layer HIP:** enforces strict layerwise visibility via $\mathbf{M}_{\mathrm{causal}}$ during both training and inference, auditing AU necessity via fold-isolated MAUMG priors and counterfactual token masking ($\mathbf{M}^{(a)}_{\mathrm{cfi}}$).
 - **RPGPO & CGPR Alignment:** assigns four-dimensional verifiable rewards to exact HIP spans with verifier-gated backward return accumulation and cross-group preference refinement.
 
 ## MER-RL in One Run
@@ -47,18 +47,16 @@ Under the token-level causal mask $\mathbf{M}_{\mathrm{causal}}$, each HIP layer
 
 | HIP Layer | JSON Block | Core Responsibility | Admitted Prefix Evidence ($\mathcal{X}_l$) | Key Operators & Verifiers |
 | :--- | :--- | :--- | :--- | :--- |
-| **L1 (P)** | `perception` | Serialize two-phase 29-ROI motion trend, energy, coherence, and sub-gate negative evidence | Instruction + all static/dynamic tokens | Eq. (1) motion credibility $\kappa_a > \tau_{\mathrm{obs}}$ ($\mathcal{A}_m$); Eq. (A.5) ROI quantizers |
-| **L2 (M)** | `mapping` | Gate candidate AUs by direction fit, magnitude, and coherence; check bilateral symmetry; score $\mathrm{Sup}(e)$ | Instruction + evidence restricted to $\mathcal{A}_m$ | Eq. (2) strength $w_a$; Eq. (3) salience-weighted support $\mathrm{Sup}(e)$; P$\to$M verifier $z_{P\to M}$ |
-| **L3 (C)** | `causal` | Anchor-gated coarse routing, fine routing $e_{\mathrm{route}}$, margin tiering, and sample-adapted DAG path selection | Instruction + evidence restricted to $\hat{\mathcal{A}}$ | Eq. (5) adapted DAG $W_{u,v}$ & optimal path $P$; Eq. (A.7) NOTEARS $h(W)$; M$\to$C verifier $z_{M\to C}$ |
-| **L4 (CF&MHV)** | `counterfactual` | Adjudicate top-3 hypotheses via sufficiency, mutual exclusion, path deletion, and counterfactual token masking | Instruction + evidence restricted to $\hat{\mathcal{A}}$ (minus $\mathcal{T}(a)$ under $\mathbf{M}^{(a)}_{\mathrm{cfi}}$) | Eq. (6) drop $\Delta_a$; Eq. (A.9) $S_{\mathrm{auth}}$; Eq. (7) $S_{\mathrm{CoT}}$ & gate $z_{\mathrm{acc}}$; CF verifier $z_{CF}$ |
-| **L5 (MC)** | `meta_cognition` | Match expressed AUs against canonical emotion prototype and calibrate final confidence | Instruction + evidence restricted to $\hat{\mathcal{A}}$ | Prototype Jaccard $S_{\mathrm{proto}}$; Eq. (8) convex confidence fusion $S_{\mathrm{conf}}$ |
+| **L1** | `perception` | Serialize 29-ROI motion trend, energy, coherence, and sub-gate negative evidence | Instruction + all static/dynamic tokens | Eq. (1) motion credibility $\kappa_a > \tau_{\mathrm{obs}}$ ($\mathcal{A}_m$); Eq. (A.5) ROI quantizers |
+| **L2** | `mapping` | Gate candidate AUs by direction fit, magnitude, and coherence; check bilateral symmetry; score $\mathrm{Sup}(e)$ | Instruction + evidence restricted to $\mathcal{A}_m$ | Eq. (2) strength $w_a$; Eq. (3) salience-weighted support $\mathrm{Sup}(e)$; perception-to-mapping verifier |
+| **L3** | `causal` | Anchor-gated coarse routing, fine routing $e_{\mathrm{route}}$, margin tiering, and sample-adapted DAG path selection | Instruction + evidence restricted to $\hat{\mathcal{A}}$ | Eq. (5) adapted DAG $W_{u,v}$ & optimal path $P$; Eq. (A.7) NOTEARS $h(W)$; routing consistency verifier |
+| **L4** | `counterfactual` | Adjudicate top-3 hypotheses via sufficiency, mutual exclusion, path deletion, and counterfactual token masking | Instruction + evidence restricted to $\hat{\mathcal{A}}$ (minus $\mathcal{T}(a)$ under $\mathbf{M}^{(a)}_{\mathrm{cfi}}$) | Eq. (6) drop $\Delta_a$; Eq. (A.9) $S_{\mathrm{auth}}$; Eq. (7) $S_{\mathrm{CoT}}$ & gate $z_{\mathrm{acc}}$; counterfactual verifier |
+| **L5** | `meta_cognition` | Match expressed AUs against canonical emotion prototype and calibrate final confidence | Instruction + evidence restricted to $\hat{\mathcal{A}}$ | Prototype Jaccard $S_{\mathrm{proto}}$; Eq. (8) convex confidence fusion $S_{\mathrm{conf}}$ |
 | **Answer** | `<answer>` | Emit `emotion`, `suppression_confidence`, `causally_necessary_AUs`, and `confidence_final` | Instruction + evidence restricted to $\hat{\mathcal{A}}$ | Appendix C.6 JSON Schema ($b_1\dots b_5$); $\mathcal{R}_{\mathrm{acc}}$ & $\mathcal{R}_{AU}$ |
 
 ## Models
 
-MER-RL defaults to `Qwen3-VL-8B` for full Token-Masked SFT + RPGPO + CGPR alignment, and also supports all open-weight MLLM backbones evaluated in zero-shot and `+HIP` instruction-transfer experiments as well as API-hosted models.
-
-### Open-Weight Local Models
+MER-RL defaults to `Qwen3-VL-8B` for full Token-Masked SFT + RPGPO + CGPR alignment, and also supports open-weight MLLM backbones evaluated in zero-shot and `+HIP` instruction-transfer experiments:
 
 | Model | Config key | Default Role / Evaluation Setting | SFT / RPGPO LoRA |
 | --- | --- | --- | --- |
@@ -69,15 +67,6 @@ MER-RL defaults to `Qwen3-VL-8B` for full Token-Masked SFT + RPGPO + CGPR alignm
 | Qwen2.5-VL-7B-Instruct | `Qwen2.5-VL-7B` | 7B zero-shot & `+HIP` transfer backbone | SFT `r=64`, RPGPO `r=16` |
 | Gemma-7B-Instruct | `Gemma-7B` | 7B zero-shot & `+HIP` transfer backbone | SFT `r=64` |
 | LLaVA-1.5-7B | `LLaVA-1.5-7B` | 7B VLM zero-shot & `+HIP` transfer backbone | SFT `r=64` |
-
-### API-Hosted Models
-
-| Provider | Model | Config key | Notes |
-| --- | --- | --- | --- |
-| OpenAI | GPT-4o / GPT-4o-mini | `gpt-4o` / `gpt-4o-mini` | Multimodal vision-language API |
-| Google | Gemini-2.5-Pro / Flash | `gemini-2.5-pro` / `gemini-2.5-flash` | Native `generateContent` transport |
-| Google | Gemini-3-Pro / Flash | `gemini-3-pro` / `gemini-3-flash` | High-throughput multimodal reasoning |
-| Anthropic | Claude-Sonnet-4.5 | `claude-sonnet-4-5` | Structured JSON reasoning baseline |
 
 ## Hardware Requirements
 
@@ -180,11 +169,11 @@ MER-RL/
 │   │   └── me_ecis.py              # ME-ECIS Q-T-A instruction builder & JSONL serializer
 │   ├── evidence/
 │   │   ├── expert_graph.py         # diagonal FACS routing, dynamic+prior GCN, causal TCN & AU/emotion heads
-│   │   ├── expert_description.py   # two-phase 29-ROI optical-flow quantizers & motion credibility kappa_a
+│   │   ├── expert_description.py   # 29-ROI optical-flow quantizers & motion credibility kappa_a
 │   │   └── projectors.py           # static/dynamic prefix projectors & token visibility index map
 │   ├── hip/
 │   │   ├── templates.py            # L1–L5 hierarchical instruction templates & Q-T-A system/user prompts
-│   │   ├── layers.py               # five-layer HIP reasoning, NOTEARS sample-adapted DAG & CF&MHV
+│   │   ├── layers.py               # five-layer HIP reasoning, NOTEARS sample-adapted DAG & hypothesis verification
 │   │   └── causal_mask.py          # token-level causal mask M_causal, counterfactual mask M_cfi & Algorithm 1
 │   ├── training/
 │   │   ├── sft.py                  # Token-Masked SFT joint trainer & masked autoregressive decoder
@@ -193,9 +182,9 @@ MER-RL/
 │   │   ├── cgpr.py                 # cross-group verified-rejected pair mining & CGPR refinement
 │   │   └── protocols.py            # strict fold-isolation enforcer & pooled MEGC evaluation runner
 │   ├── llm/
-│   │   ├── registry.py             # open-weight (Qwen3-VL-8B, Gemma-4-31B, etc.) & API model registry
+│   │   ├── registry.py             # open-weight MLLM backbone registry (Qwen3-VL-8B, Gemma-4-31B, etc.)
 │   │   ├── local_models.py         # HuggingFace + PEFT LoRA (r=64 / r=16) & 4-bit NF4 loader
-│   │   └── client.py               # unified local and hosted API generation client
+│   │   └── client.py               # unified MLLM generation client
 │   ├── eval/
 │   │   └── metrics.py              # pooled ACC/UAR/UF1, 12-core AU UF1, BLEU, ROUGE-1/L & causal diagnostics
 │   └── cli/
