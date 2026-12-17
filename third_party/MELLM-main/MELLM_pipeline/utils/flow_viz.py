@@ -1,7 +1,3 @@
-"""Flow visualisation helpers (colour-wheel rendering)."""
-
-
-
 import numpy as np
 
 def make_colorwheel():

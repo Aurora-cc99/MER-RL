@@ -1,4 +1,3 @@
-"""Import smoke-test for the MEFlowNet pipeline."""
 import sys
 import traceback
 

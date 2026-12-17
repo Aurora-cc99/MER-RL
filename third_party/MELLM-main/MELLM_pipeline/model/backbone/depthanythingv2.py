@@ -1,4 +1,3 @@
-"""DepthAnythingV2 backbone integration for MEFlowNet."""
 import torch
 import torch.nn as nn
 import timm

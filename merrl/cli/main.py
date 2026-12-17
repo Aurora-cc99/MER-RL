@@ -1,5 +1,3 @@
-"""CLI entry point for MER-RL (`python -m merrl.cli.main`)."""
-
 from __future__ import annotations
 
 import argparse
@@ -109,7 +107,6 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_fit_maumg(args: argparse.Namespace) -> int:
-    """Estimate fold-isolated MAUMG priors from an ME-ECIS JSONL or configured benchmark."""
     cfg = load_config(args.config)
     samples: List[MESample] = []
     if args.ecis_jsonl:
@@ -164,7 +161,6 @@ def cmd_fit_maumg(args: argparse.Namespace) -> int:
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
-    """Evaluate a JSONL file of predictions against ground-truth MER, 12-AU, and ME-VQA fields."""
     cfg = load_config(args.config)
     maumg = MAUMGGuide(cfg.maumg)
     rows = [
@@ -222,7 +218,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
 
 def cmd_demo_chain(args: argparse.Namespace) -> int:
-    """Synthesize a canonical five-layer HIP Q-T-A chain for any of the 8 emotions (Supplementary Section D)."""
     cfg = load_config(args.config)
     maumg = MAUMGGuide(cfg.maumg)
     pipeline = MERRLPipeline(config=cfg, maumg=maumg)

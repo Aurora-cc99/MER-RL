@@ -110,13 +110,10 @@ The vendored MEFlowNet optical-flow front end (`third_party/MELLM-main/MELLM_pip
 ## 3. Run
 
 ```bash
-# single-clip inference
 python -m merrl.cli.main run --clip path/to/clip_frames --dataset casme3 --checkpoint runs/merrl_aligned_fold01
 
-# evaluate predictions across MER, 12-AU, and ME-VQA
 python -m merrl.cli.main eval --predictions path/to/predictions.jsonl --output runs/eval_report.json
 
-# synthesize and schema-verify a five-layer HIP causal chain
 python -m merrl.cli.main demo-chain --emotion disgust
 ```
 
@@ -125,49 +122,49 @@ python -m merrl.cli.main demo-chain --emotion disgust
 ```text
 MER-RL/
 ├── configs/
-│   └── mer_rl.yaml                 # unified runtime, evidence, MAUMG, HIP, SFT, RPGPO & CGPR config (all paths "")
+│   └── mer_rl.yaml
 ├── scripts/
-│   ├── build_me_ecis.py            # builds structured ME-ECIS Q-T-A causal instruction records
-│   ├── sft_launcher.py             # Stage-1 Token-Masked SFT & +HIP general-backbone transfer launcher
-│   ├── rpgpo_launcher.py           # Stage-2 RPGPO (600 steps) + Stage-3 CGPR (400 steps) launcher
-│   └── loso_launcher.py            # strict fold-isolated LOSO, LODO & DFME cross-domain evaluation launcher
+│   ├── build_me_ecis.py
+│   ├── sft_launcher.py
+│   ├── rpgpo_launcher.py
+│   └── loso_launcher.py
 ├── merrl/
-│   ├── config.py                   # typed dataclass configs & MERRL_* environment variable overrides
-│   ├── schemas.py                  # L1–L5 Q-T-A contracts & executable JSON Schema verifier (b1..b5)
-│   ├── pipeline.py                 # end-to-end Evidence Engine -> MAUMG -> HIP inference pipeline
+│   ├── config.py
+│   ├── schemas.py
+│   ├── pipeline.py
 │   ├── knowledge/
-│   │   ├── au_anatomy.py           # 29-ROI FACS partition, 19 AUs, 12 core AUs & canonical direction sectors
-│   │   └── maumg.py                # fold-isolated MAUMG P(a|e) priors, salience tiers & Proposition 1 ratio
+│   │   ├── au_anatomy.py
+│   │   └── maumg.py
 │   ├── data/
-│   │   ├── paths.py                # portable dataset path resolvers (all local defaults empty "")
-│   │   ├── datasets.py             # benchmark dataset loaders + LOSO/LODO/DFME splits
-│   │   └── me_ecis.py              # ME-ECIS Q-T-A instruction builder & JSONL serializer
+│   │   ├── paths.py
+│   │   ├── datasets.py
+│   │   └── me_ecis.py
 │   ├── evidence/
-│   │   ├── expert_graph.py         # diagonal FACS routing, dynamic+prior GCN, causal TCN & AU/emotion heads
-│   │   ├── expert_description.py   # 29-ROI optical-flow quantizers & motion credibility kappa_a
-│   │   └── projectors.py           # static/dynamic prefix projectors & token visibility index map
+│   │   ├── expert_graph.py
+│   │   ├── expert_description.py
+│   │   └── projectors.py
 │   ├── hip/
-│   │   ├── templates.py            # L1–L5 hierarchical instruction templates & Q-T-A system/user prompts
-│   │   ├── layers.py               # five-layer HIP reasoning, NOTEARS sample-adapted DAG & hypothesis verification
-│   │   └── causal_mask.py          # token-level causal mask M_causal, counterfactual mask M_cfi & Algorithm 1
+│   │   ├── templates.py
+│   │   ├── layers.py
+│   │   └── causal_mask.py
 │   ├── training/
-│   │   ├── sft.py                  # Token-Masked SFT joint trainer & masked autoregressive decoder
-│   │   ├── rewards.py              # 4D verifiable rewards, 3-phase cosine schedule & 6-span stage credits
-│   │   ├── rpgpo.py                # backward stage returns, preference residuals (Prop. A.1) & RPGPO update
-│   │   ├── cgpr.py                 # cross-group verified-rejected pair mining & CGPR refinement
-│   │   └── protocols.py            # strict fold-isolation enforcer & pooled MEGC evaluation runner
+│   │   ├── sft.py
+│   │   ├── rewards.py
+│   │   ├── rpgpo.py
+│   │   ├── cgpr.py
+│   │   └── protocols.py
 │   ├── llm/
-│   │   ├── registry.py             # open-weight MLLM backbone registry (Qwen3-VL-8B, Gemma-4-31B, etc.)
-│   │   ├── local_models.py         # HuggingFace + PEFT LoRA (r=64 / r=16) & 4-bit NF4 loader
-│   │   └── client.py               # unified MLLM generation client
+│   │   ├── registry.py
+│   │   ├── local_models.py
+│   │   └── client.py
 │   ├── eval/
-│   │   └── metrics.py              # pooled ACC/UAR/UF1, 12-core AU UF1, BLEU, ROUGE-1/L & causal diagnostics
+│   │   └── metrics.py
 │   └── cli/
-│       └── main.py                 # `python -m merrl.cli.main` entry point
+│       └── main.py
 ├── tests/
-│   └── test_mer_rl.py              # unit, mathematical property, CLI & zero-local-path verification suite
+│   └── test_mer_rl.py
 └── third_party/
-    └── MELLM-main/MELLM_pipeline/  # vendored MEFlowNet optical-flow extraction pipeline
+    └── MELLM-main/MELLM_pipeline/
 ```
 
 ## Acknowledgements

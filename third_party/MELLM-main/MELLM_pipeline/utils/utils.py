@@ -1,4 +1,3 @@
-"""General-purpose utilities for the MEFlowNet pipeline."""
 import cv2
 import torch
 import torch.nn.functional as F
@@ -161,7 +160,6 @@ import torch
 import torch.nn.functional as F
 import numpy as np
 from scipy import interpolate
-
 
 
 class InputPadder:

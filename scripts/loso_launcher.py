@@ -1,16 +1,3 @@
-"""End-to-End Fold-Isolated Benchmark Sweep Launcher (LOSO / LODO / Unseen / DFME).
-
-Orchestrates strict fold-isolated training and evaluation across the five public ME
-benchmarks (CASME II, SAMM, CAS(ME)^3, DFME-Test-A/B, and 4DME):
-  1. Strict fold isolation assertion & fold-estimated MAUMG priors (Table A.1 / Section B.3)
-  2. Fold-isolated ME-ECIS Q-T-A causal instruction construction
-  3. Stage-1 Token-Masked SFT (10 epochs, rank-64 LoRA + Dual-Channel Evidence Engine)
-  4. Stage-2 RPGPO (600 steps, G=4, 3-phase cosine schedule, rank-16 LoRA)
-  5. Stage-3 CGPR (400 steps on cross-group verified-rejected pairs)
-  6. Held-out fold inference under token-level causal masking + pooled MEGC metrics,
-     with per-fold checkpoint resumption (`fold_status.json`).
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -72,7 +59,6 @@ def _train_and_align_fold(
     quantization: str = "",
     dry_run: bool = False,
 ) -> tuple[MERRLSFTSystem, Any, str]:
-    """Run Stage-1 SFT -> Stage-2 RPGPO -> Stage-3 CGPR for a single isolated fold."""
     analyzer = ExpertDescriptionAnalyzer(cfg.evidence, fold_maumg)
     builder = MEECISBuilder(cfg, fold_maumg)
     train_records = builder.build_corpus(
@@ -91,7 +77,6 @@ def _train_and_align_fold(
         else {"stage": "init"}
     )
 
-    # ---------------- Stage 1: Token-Masked SFT ----------------
     if status.get("stage") in ("init", None):
         if dry_run:
             backbone_model = None
@@ -153,7 +138,6 @@ def _train_and_align_fold(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    # ---------------- Stage 2 & 3: RPGPO + CGPR ----------------
     policy_sys, ref_sys, tokenizer, device = build_policy_and_reference_systems(
         cfg=cfg,
         maumg=fold_maumg,
@@ -183,7 +167,7 @@ def _train_and_align_fold(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="", help="Path to configs/mer_rl.yaml")
     parser.add_argument(
         "--protocol",
@@ -311,7 +295,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             if aligned_sys is None:
                 return base_art.qta
 
-            # Decode through trained MERRLSFTSystem under token-level causal mask M_{causal}
             aligned_sys.eval()
             test_rec = MEECISBuilder(cfg, guide).build_record(
                 sample, recs, enforce_gt_supervision=False

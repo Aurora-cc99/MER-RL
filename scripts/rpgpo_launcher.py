@@ -1,11 +1,3 @@
-"""Stage-2 RPGPO (600 steps) + Stage-3 CGPR (400 steps) Alignment Launcher for MER-RL.
-
-Executes authentic token-masked MLLM rollout sampling, reference-policy logprob tracking
-(via zero-duplicate-VRAM PEFT adapter merging + rank-16 RL LoRA attachment), token-masked
-counterfactual drop verification, RPGPO stage-wise preference updates, and CGPR cross-group
-preference refinement.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -50,7 +42,6 @@ def build_rl_prompt_sample(
     cfg: MERRLConfig,
     device: str,
 ) -> RLPromptSample:
-    """Convert an ECISRecord into an RLPromptSample for group rollout generation."""
     prompt_text = f"{rec.system_prompt}\n\n{rec.question}\n"
     if tokenizer is not None and hasattr(tokenizer, "__call__"):
         p_ids = list(tokenizer(prompt_text, add_special_tokens=True)["input_ids"])
@@ -118,7 +109,6 @@ def build_policy_and_reference_systems(
     quantization: str = "",
     dry_run: bool = False,
 ) -> Tuple[MERRLSFTSystem, Optional[MERRLSFTSystem], Any, str]:
-    """Initialize Stage-2 trainable rank-16 LoRA policy pi_theta and frozen SFT reference pi_{ref}."""
     sft_best = None
     if sft_checkpoint_dir is not None:
         cand = sft_checkpoint_dir / "best_sft"
@@ -131,7 +121,6 @@ def build_policy_and_reference_systems(
         ).to(device)
         if sft_best is not None and (sft_best / "evidence_and_hip_heads.pt").is_file():
             policy_sys.load_evidence_heads(sft_best)
-        # Freeze evidence encoders during RL (only MLLM policy head updates, per Appendix A.5)
         for mod in (
             policy_sys.expert_graph,
             policy_sys.expert_desc,
@@ -168,7 +157,6 @@ def build_policy_and_reference_systems(
             base_model = merged_sft.merge_and_unload()
             LOGGER.info("Merged Stage-1 SFT LoRA into base model to form frozen pi_{ref}.")
 
-    # Attach Stage-2 rank-16 RPGPO LoRA (~0.4% parameters; disabling adapter recovers exact pi_{ref})
     rl_backbone = apply_merrl_lora(
         base_model,
         r=cfg.rpgpo.lora_r,
@@ -189,7 +177,6 @@ def build_policy_and_reference_systems(
     if (sft_best / "evidence_and_hip_heads.pt").is_file():
         policy_sys.load_evidence_heads(sft_best)
 
-    # Freeze evidence modules so only rank-16 LoRA adapters update (Appendix A.5 line 351)
     for mod in (
         policy_sys.expert_graph,
         policy_sys.expert_desc,
@@ -214,7 +201,6 @@ def run_rpgpo_and_cgpr(
     max_rollout_tokens: int = 512,
     seed_anchor_in_dry_run: bool = False,
 ) -> Dict[str, Any]:
-    """Execute Stage-2 RPGPO (Eq. 20) followed by Stage-3 CGPR (Eq. 21) and save checkpoints."""
     analyzer = ExpertDescriptionAnalyzer(cfg.evidence, maumg)
     prompt_pool = [
         build_rl_prompt_sample(r, tokenizer, analyzer, cfg, device) for r in records
@@ -261,7 +247,6 @@ def run_rpgpo_and_cgpr(
         all_rollout_groups.extend(batch_groups)
 
         if (step + 1) == cfg.rpgpo.format_stabilization_steps:
-            # Save MER-RL(SFT + 100 format-stabilization steps) checkpoint per Section V-C5
             fmt_dir = out_dir / "format_stabilized_100"
             fmt_dir.mkdir(parents=True, exist_ok=True)
             if policy_sys.backbone is not None and hasattr(policy_sys.backbone, "save_pretrained"):
@@ -281,7 +266,6 @@ def run_rpgpo_and_cgpr(
     if policy_sys.backbone is not None and hasattr(policy_sys.backbone, "save_pretrained"):
         policy_sys.backbone.save_pretrained(str(out_dir / "rpgpo_lora_adapter"))
 
-    # ---------------- Stage 3: Cross-Group Preference Refinement (CGPR) ----------------
     cgpr_history: List[Dict[str, float]] = []
     if cfg.cgpr.enabled:
         pairs = mine_cross_group_pairs(
@@ -290,7 +274,6 @@ def run_rpgpo_and_cgpr(
         )
         LOGGER.info("Mined %d cross-group verified-rejected pairs for CGPR.", len(pairs))
         if pairs:
-            # Pre-evaluate exact frozen RPGPO policy logprobs pi_{RPGPO}(y) before CGPR updates (Eq. 21)
             frozen_pos_map: Dict[str, torch.Tensor] = {}
             frozen_neg_map: Dict[str, torch.Tensor] = {}
             for pair in pairs:
@@ -326,7 +309,7 @@ def run_rpgpo_and_cgpr(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="", help="Path to configs/mer_rl.yaml")
     parser.add_argument("--ecis-jsonl", required=True, help="Path to training ME-ECIS JSONL")
     parser.add_argument("--sft-checkpoint", default="", help="Path to Stage-1 SFT checkpoint dir")

@@ -1,13 +1,3 @@
-"""HIP L1-L5 Hierarchical Instruction Templates and Q-T-A Prompts.
-
-Directly implements Supplementary Appendix C.1-C.6:
-  - L1 (Perception / P): structured ROI motion evidence without AU/emotion judgment
-  - L2 (Mapping / M): direction, magnitude, and coherence gating + salience-weighted Sup(e)
-  - L3 (Causal Routing / C): anchor-gated coarse routing, fine routing, d_route tiering, DAG chain
-  - L4 (CF&MHV): multi-hypothesis sufficiency/exclusion/deletion + token-masked counterfactual Delta_a
-  - L5 (Metacognitive / MC): prototype Jaccard S_proto, convex confidence fusion S_conf, description
-"""
-
 from __future__ import annotations
 
 import json
@@ -32,7 +22,6 @@ L5_TEMPLATE = """[SYSTEM] You are an expert in expression-prototype matching and
 
 
 def build_qta_system_prompt() -> str:
-    """Unified Q-T-A system instruction serializing L1-L5 inside <think> and decision fields in <answer>."""
     return (
         "You are MER-RL, a FACS-grounded causal micro-expression reasoning assistant. "
         "Reason strictly in five sequential layers inside <think>{...}</think> — "
@@ -49,7 +38,6 @@ def build_qta_user_prompt(
     dataset: str = "",
     candidate_emotions: Sequence[str] = ADJUDICATED_EMOTIONS,
 ) -> str:
-    """Format 29-ROI two-phase motion records into the structured MotionPrompt user query."""
     salient = [
         r.to_l1_dict()
         for r in roi_records

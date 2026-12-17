@@ -1,4 +1,3 @@
-"""Flow feature extraction from MEFlowNet predictions."""
 import cv2
 import numpy as np
 import torch

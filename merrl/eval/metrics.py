@@ -1,15 +1,3 @@
-"""Exact pooled MEGC recognition, 12-AU detection, and ME-VQA generation metrics.
-
-Implements Section V-B (Eqs. 22-23) and Supplementary Appendix B.5 (Eq. B.3):
-  - Recognition: ACC, UAR, and UF1 over pooled test folds (Eq. B.3)
-  - AU Detection: Category-wise binary F1_a and unweighted average UF1 over the
-    12 core AUs (AU1, AU2, AU4, AU5, AU6, AU7, AU9, AU10, AU12, AU14, AU15, AU17)
-  - Text Generation (ME-VQA): BLEU (Eq. 22), ROUGE-1 recall (Eq. 23), and ROUGE-L
-    harmonic mean of LCS precision and recall
-  - Qualitative / Control Diagnostics: Cohen's d for counterfactual controls (Table A.3),
-    emotion-conditioned AU correlation matrices (Fig. 9), and 4-level task summary (Fig. 10).
-"""
-
 from __future__ import annotations
 
 import math
@@ -21,7 +9,6 @@ from ..knowledge.au_anatomy import ALL_19_AUS, CORE_12_AUS, canonical_au_code
 
 
 def accuracy_score(y_true: Sequence[str], y_pred: Sequence[str]) -> float:
-    """Pooled recognition accuracy ACC = (1 / N_test) sum_k TP_k (Eq. B.3)."""
     if not y_true:
         return 0.0
     hits = sum(1 for t, p in zip(y_true, y_pred) if t == p)
@@ -34,7 +21,6 @@ def unweighted_average_recall(
     labels: Optional[Sequence[str]] = None,
     eps: float = 1e-12,
 ) -> float:
-    """Unweighted Average Recall UAR = (1 / N_cls) sum_k TP_k / (n_k + eps) (Eq. B.3)."""
     classes = list(labels) if labels is not None else sorted({t for t in y_true})
     supported = [c for c in classes if any(t == c for t in y_true)]
     if not supported:
@@ -52,7 +38,6 @@ def unweighted_f1(
     y_pred: Sequence[str],
     labels: Optional[Sequence[str]] = None,
 ) -> Tuple[float, Dict[str, float]]:
-    """Unweighted F1 UF1 = (1 / N_cls) sum_k 2 TP_k / (2 TP_k + FP_k + FN_k) (Eq. B.3)."""
     classes = list(labels) if labels is not None else sorted({t for t in y_true})
     supported = [c for c in classes if any(t == c for t in y_true)]
     if not supported:
@@ -73,7 +58,6 @@ def core_12_au_uf1(
     au_pred: Sequence[Sequence[str]],
     core_aus: Sequence[str] = CORE_12_AUS,
 ) -> Tuple[float, Dict[str, float]]:
-    """Category-wise binary F1_a and unweighted average UF1 over the 12 core AUs (Table II)."""
     norm_true = [
         {canonical_au_code(a) for a in seq if canonical_au_code(a)} for seq in au_true
     ]
@@ -105,7 +89,6 @@ def bleu_score(
     max_n: int = 4,
     weights: Optional[Sequence[float]] = None,
 ) -> float:
-    """Exact BLEU formula of Main Eq. (22)."""
     cand_toks = (candidate or "").lower().split()
     ref_toks = (reference or "").lower().split()
     if not cand_toks or not ref_toks:
@@ -119,7 +102,6 @@ def bleu_score(
         r_grams = _ngram_counts(ref_toks, n)
         total_c = sum(c_grams.values())
         clipped = sum(min(cnt, r_grams.get(g, 0)) for g, cnt in c_grams.items())
-        # Add-epsilon smoothing prevents -inf on sparse short ME descriptions
         p_n = max(clipped, 1e-9) / max(1, total_c)
         log_sum += float(w) * math.log(p_n)
 
@@ -130,7 +112,6 @@ def bleu_score(
 
 
 def rouge_1_recall(candidate: str, reference: str) -> float:
-    """Exact ROUGE-1 unigram recall formula of Main Eq. (23)."""
     cand_toks = (candidate or "").lower().split()
     ref_toks = (reference or "").lower().split()
     if not ref_toks:
@@ -143,7 +124,6 @@ def rouge_1_recall(candidate: str, reference: str) -> float:
 
 
 def rouge_l_f1(candidate: str, reference: str) -> float:
-    """Harmonic mean of LCS precision and recall (Section V-B)."""
     cand = (candidate or "").lower().split()
     ref = (reference or "").lower().split()
     if not cand or not ref:
@@ -168,7 +148,6 @@ def rouge_l_f1(candidate: str, reference: str) -> float:
 
 
 def cohens_d(sample_a: Sequence[float], sample_b: Sequence[float]) -> float:
-    """Pooled-variance Cohen's d effect size for counterfactual control experiments (Table A.3)."""
     if len(sample_a) < 2 or len(sample_b) < 2:
         return 0.0
     a = np.asarray(sample_a, dtype=np.float64)
@@ -186,7 +165,6 @@ def emotion_conditioned_au_correlations(
     activated_au_sets: Sequence[Sequence[str]],
     au_vocab: Sequence[str] = CORE_12_AUS,
 ) -> Dict[str, np.ndarray]:
-    """Compute emotion-conditioned AU co-activation correlation matrices (Fig. 9)."""
     k = len(au_vocab)
     idx_map = {au: i for i, au in enumerate(au_vocab)}
     by_emo: Dict[str, List[np.ndarray]] = {}
@@ -222,7 +200,6 @@ def evaluate_full_merrl_suite(
     y_true_coarse: Sequence[str] = (),
     y_pred_coarse: Sequence[str] = (),
 ) -> Dict[str, Any]:
-    """Compute complete MER + 12-AU + ME-VQA + 4-Level Hierarchical evaluation summary."""
     acc = accuracy_score(y_true, y_pred)
     uar = unweighted_average_recall(y_true, y_pred)
     uf1, per_class_f1 = unweighted_f1(y_true, y_pred)

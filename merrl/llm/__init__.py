@@ -1,5 +1,3 @@
-"""LLM Registry, Local HuggingFace/PEFT LoRA Loader, and Unified Inference Client."""
-
 from __future__ import annotations
 
 from .client import LLMClient, LLMGenerationResult

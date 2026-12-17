@@ -1,4 +1,3 @@
-"""Config parser for MEFlowNet JSON config files."""
 import json
 import argparse
 

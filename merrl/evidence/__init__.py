@@ -1,5 +1,3 @@
-"""Dual-Channel Evidence Engine: Expert-Graph, Expert-Description, and Prefix Projectors."""
-
 from __future__ import annotations
 
 from .expert_description import (

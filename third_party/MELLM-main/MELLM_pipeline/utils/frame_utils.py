@@ -1,4 +1,3 @@
-"""Frame I/O utilities for MEFlowNet data loading."""
 import numpy as np
 from PIL import Image
 from os.path import *

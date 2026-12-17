@@ -1,4 +1,3 @@
-"""Distributed data-parallel utilities for MEFlowNet."""
 import os
 from time import sleep
 import numpy as np

@@ -1,16 +1,3 @@
-"""Token-Level Causal Mask M_{causal} and Counterfactual Mask M^{(a)}_{cfi} (Algorithm 1).
-
-Implements Section III-C2 (Eq. 4), Section III-C4 (Eq. 6), Section III-D (Eq. 11),
-and Supplementary Appendix A.4 (Eq. A.11, Algorithm 1, and Table A.3 controls):
-
-  1. M_{causal}[t, t'] = 0 if t' <= t and t' in N(t) = X_{ell(t)} U Y_{ell(t)-1} U Y_{ell(t)},
-                         -inf otherwise (Eq. 4), applied during BOTH training and inference.
-  2. M^{(a)}_{cfi}[t, t'] = -inf if ell(t) >= 3 and t' in T(a) = {iota(a)} U I_{dyn}(a) U I_{CoT}(a),
-                            0 otherwise (Eq. A.11).
-  3. Algorithm 1 differentiable causal-consistency loss:
-       L_{causal} = (1/4) ( [tau_{auth} - S_{auth}]_+ + [tau_{cfi} - Delta^max_P]_+ + h(W)^2 + eta_P ).
-"""
-
 from __future__ import annotations
 
 import re
@@ -27,15 +14,14 @@ from ..knowledge.au_anatomy import ALL_19_AUS, AU_ANATOMY, canonical_au_code
 from ..knowledge.maumg import MAUMGGuide
 from ..schemas import locate_response_layer_char_spans
 
-NEG_INF = -1e4  # Safe additive attention mask value compatible with bf16/fp16/fp32
+NEG_INF = -1e4
 
 
 @dataclass
 class SequenceTokenPartition:
-    """Token-level HIP layer assignments ell(t) in {0..6} and AU token spans."""
 
     layout: EvidenceTokenLayout
-    token_layers: List[int]  # length T_total; values in 0..6
+    token_layers: List[int]
     layer_spans: Dict[int, List[int]] = field(default_factory=dict)
     cot_au_tokens: Dict[str, List[int]] = field(default_factory=dict)
     emotion_answer_tokens: List[int] = field(default_factory=list)
@@ -79,7 +65,6 @@ def partition_sequence_tokens(
     response_token_offsets: Optional[Sequence[Tuple[int, int]]] = None,
     n_response_tokens: Optional[int] = None,
 ) -> SequenceTokenPartition:
-    """Assign each token in [prefix (ell=0) + response (ell in 1..6)] its layer and AU spans."""
     prefix_len = layout.prefix_length
     char_spans = locate_response_layer_char_spans(response_text)
     text_len = max(1, len(response_text))
@@ -107,7 +92,6 @@ def partition_sequence_tokens(
         token_layers.append(assigned)
         layer_spans[assigned].append(abs_idx)
 
-    # Identify I_{CoT}(a) inside response tokens for each AU
     cot_au_tokens: Dict[str, List[int]] = {}
     for au in ALL_19_AUS:
         char_ivs = _find_au_char_intervals(response_text, au)
@@ -117,13 +101,11 @@ def partition_sequence_tokens(
         matched_toks: List[int] = []
         for r_idx, (c_lo, c_hi) in enumerate(offsets):
             abs_idx = prefix_len + r_idx
-            # Only response tokens inside <think> (layers 1..5) belong to I_{CoT}(a)
             if token_layers[abs_idx] in (1, 2, 3, 4, 5):
                 if any(c_lo < hi and c_hi > lo for lo, hi in char_ivs):
                     matched_toks.append(abs_idx)
         cot_au_tokens[au] = matched_toks
 
-    # Identify emotion token span inside <answer> for p_theta(e_hat | M) (Eq. 6)
     emo_span = _find_answer_emotion_char_span(response_text)
     emo_tokens: List[int] = []
     if emo_span is not None:
@@ -150,11 +132,6 @@ def build_token_causal_mask(
     device: Optional[torch.device | str] = None,
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Build additive 4D attention mask M_{causal} [1, 1, T, T] implementing Eq. (4).
-
-    M_{causal}[t, t'] = 0      if t' <= t and t' in X_{ell(t)} U Y_{ell(t)-1} U Y_{ell(t)},
-                        -1e4   otherwise.
-    """
     t_total = partition.total_length
     mask = torch.full((t_total, t_total), NEG_INF, dtype=dtype, device=device)
 
@@ -177,7 +154,6 @@ def build_token_causal_mask(
             allowed.update(response_by_layer[ell])
         if ell >= 2:
             allowed.update(response_by_layer[ell - 1])
-        # Always allow self-attention on token t itself so softmax row is never all -inf
         allowed.add(t)
         valid_ancestors = [tp for tp in allowed if tp <= t]
         mask[t, valid_ancestors] = 0.0
@@ -192,7 +168,6 @@ def select_intervention_target_au(
     emotion: str,
     rng: Optional[np.random.Generator] = None,
 ) -> str:
-    """Select target AU under Table A.3 counterfactual control modes."""
     mode = (intervention or "anchor_zeroing").strip().lower()
     code = canonical_au_code(au) or au
     if mode in ("anchor_zeroing", "anchor_conditional_replacement"):
@@ -219,13 +194,6 @@ def build_counterfactual_mask(
     dtype: torch.dtype = torch.float32,
     mask_prefix_evidence: bool = True,
 ) -> torch.Tensor:
-    """Build additive 4D counterfactual mask M^{(a)}_{cfi} [1, 1, T, T] (Eq. A.11).
-
-    Blocks all tokens with ell(t) >= 3 (C, CF&MHV, MC, Answer) from attending to
-    T(a) = {iota(a)} U I_{dyn}(a) U I_{CoT}(a). When `mask_prefix_evidence=False`
-    (used by Table A.3 `anchor_conditional_replacement`), prefix evidence tokens remain
-    unmasked because their embeddings are replaced in-distribution while I_{CoT}(a) is masked.
-    """
     t_total = partition.total_length
     m_cfi = torch.zeros((t_total, t_total), dtype=dtype, device=device)
     code = canonical_au_code(au) or au
@@ -248,7 +216,6 @@ def build_counterfactual_mask(
 
 
 class IncrementalHIPMaskTracker:
-    """Tracks generated text online during autoregressive decoding to enforce M_{causal} (Eq. 4)."""
 
     def __init__(
         self,
@@ -281,7 +248,6 @@ class IncrementalHIPMaskTracker:
         device: Optional[torch.device | str] = None,
         dtype: torch.dtype = torch.float32,
     ) -> torch.Tensor:
-        """Advance by one generated token and return its 1D causal attention row [1, 1, 1, T_cur]."""
         self.generated_text += new_token_piece
         cur_layer = self.current_layer_from_text(self.generated_text)
         self.token_layers.append(cur_layer)
@@ -304,14 +270,13 @@ def _emotion_span_prob(
     input_ids: torch.Tensor,
     emotion_positions: Sequence[int],
 ) -> torch.Tensor:
-    """Compute length-normalized probability p_theta(e_hat | M) over emotion token positions (Eq. 6)."""
     valid_pos = [int(p) for p in emotion_positions if 1 <= int(p) < input_ids.shape[1]]
     if not valid_pos:
         valid_pos = [max(1, input_ids.shape[1] - 1)]
     log_probs = F.log_softmax(logits.float(), dim=-1)
     token_lps: List[torch.Tensor] = []
     for pos in valid_pos:
-        target_tok = input_ids[:, pos]  # predicted by position pos - 1
+        target_tok = input_ids[:, pos]
         lp = log_probs[:, pos - 1, :].gather(-1, target_tok.unsqueeze(-1)).squeeze(-1)
         token_lps.append(lp)
     mean_lp = torch.stack(token_lps, dim=-1).mean(dim=-1)
@@ -330,12 +295,6 @@ def evaluate_counterfactual_drops(
     inputs_embeds: Optional[torch.Tensor] = None,
     inactive_aus: Optional[Set[str]] = None,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-    """Evaluate p_0 and counterfactual drops Delta_a = [p_0 - p_{-a}]_+ for all path AUs (Eq. 6).
-
-    When `inputs_embeds` [1, T, d] is provided and `forward_logits_fn` accepts
-    `(embeds_batch, mask_batch)`, evaluates p_0 and ALL |A_P| counterfactual masks in a
-    SINGLE batched forward pass `[1 + |A_P|, T, d]` (Supplementary Appendix A.4 line 272).
-    """
     guide = maumg or MAUMGGuide()
     mode = (intervention or "anchor_zeroing").strip().lower()
     aus_list = list(path_aus)
@@ -357,7 +316,6 @@ def evaluate_counterfactual_drops(
         [inputs_embeds] if inputs_embeds is not None else []
     )
 
-    # Pre-compute in-distribution inactive baseline embeddings for anchor_conditional_replacement
     inactive_pool = sorted(
         (inactive_aus if inactive_aus else set(ALL_19_AUS)) - set(aus_list)
     )
@@ -376,7 +334,6 @@ def evaluate_counterfactual_drops(
             mod_emb = inputs_embeds.clone()
             if is_replacement:
                 code = canonical_au_code(target_au) or target_au
-                # Replace static & dynamic prefix tokens with fold/sample inactive conditional mean
                 static_idx = partition.layout.static_index_by_au.get(code)
                 if static_idx is not None and inactive_pool:
                     ref_s_indices = [
@@ -394,11 +351,11 @@ def evaluate_counterfactual_drops(
                     mod_emb[:, dyn_indices, :] = all_dyn_mean.expand(-1, len(dyn_indices), -1)
             embed_list.append(mod_emb)
 
-    batched_masks = torch.cat(mask_list, dim=0)  # [1 + |A_P|, 1, T, T]
+    batched_masks = torch.cat(mask_list, dim=0)
     batched_ids = input_ids.expand(len(mask_list), -1)
 
     if inputs_embeds is not None:
-        batched_embeds = torch.cat(embed_list, dim=0)  # [1 + |A_P|, T, d]
+        batched_embeds = torch.cat(embed_list, dim=0)
         try:
             batched_logits = forward_logits_fn(batched_masks, batched_embeds)
             all_probs = _emotion_span_prob(
@@ -413,7 +370,6 @@ def evaluate_counterfactual_drops(
         except TypeError:
             pass
 
-    # Fallback sequential evaluation when custom single-sample callback is provided
     logits_base = forward_logits_fn(mask_list[0])
     p_0 = _emotion_span_prob(logits_base, input_ids, partition.emotion_answer_tokens)
     deltas = {}
@@ -439,10 +395,6 @@ def compute_differentiable_causal_loss(
     inputs_embeds: Optional[torch.Tensor] = None,
     inactive_aus: Optional[Set[str]] = None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
-    """Algorithm 1 (Supplementary Appendix A.4) & Main Eq. (11):
-
-    L_{causal} = (1/4) * ( [tau_{auth} - S_{auth}]_+ + [tau_{cfi} - Delta^max_P]_+ + h(W)^2 + eta_P ).
-    """
     cfg = hip_cfg or HIPConfig()
 
     _, deltas = evaluate_counterfactual_drops(

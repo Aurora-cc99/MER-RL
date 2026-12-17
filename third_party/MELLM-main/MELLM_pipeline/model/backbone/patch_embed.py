@@ -1,6 +1,3 @@
-"""Patch embedding layer for the MEFlowNet ViT backbone."""
-
-
 from typing import Callable, Optional, Tuple, Union
 
 from torch import Tensor

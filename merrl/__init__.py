@@ -1,5 +1,3 @@
-"""MER-RL: Hierarchical Causal Reasoning and Reinforcement-Learning-Aligned Framework for Micro-Expression Video Understanding."""
-
 from __future__ import annotations
 
 __version__ = "1.0.0"

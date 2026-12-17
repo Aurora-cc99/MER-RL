@@ -1,5 +1,3 @@
-"""Local open-weight MLLM & PEFT LoRA loader for MER-RL (no hardcoded local paths)."""
-
 from __future__ import annotations
 
 import logging
@@ -15,7 +13,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 class WeightsUnavailableError(RuntimeError):
-    """Raised when local weights are neither configured nor available in cache."""
+    pass
 
 
 def _env_key_for_model(spec: ModelSpec) -> str:
@@ -28,7 +26,6 @@ def resolve_local_weights_dir(
     paths_cfg: Optional[PathsConfig] = None,
     explicit_path: str = "",
 ) -> Optional[Path]:
-    """Resolve local checkpoint path from explicit override, env var, or paths.weights_root."""
     if explicit_path and explicit_path.strip():
         return Path(explicit_path.strip())
 
@@ -48,7 +45,6 @@ def resolve_local_weights_dir(
 
 
 def bnb_4bit_config() -> Any:
-    """Create NF4 double-quantized 4-bit BitsAndBytesConfig for low-VRAM runs."""
     import torch
     from transformers import BitsAndBytesConfig
 
@@ -88,7 +84,6 @@ def load_local_backbone(
     device_map: str | Dict[str, Any] = "auto",
     allow_hf_hub_download: bool = False,
 ) -> LoadedBackbone:
-    """Load an open-weight MLLM backbone from a configured local directory."""
     import torch
     import transformers
 
@@ -143,8 +138,6 @@ def load_local_backbone(
         if auto_cls is not None and auto_cls not in candidate_loaders:
             candidate_loaders.append(auto_cls)
 
-    # Use SDPA attention implementation so arbitrary 4D additive float masks (M_causal & M_cfi)
-    # are supported natively across Qwen3-VL, Qwen2.5-VL, Gemma, LLaVA, and InternVL backbones.
     model = None
     last_err: Optional[Exception] = None
     for loader_cls in candidate_loaders:
@@ -197,7 +190,6 @@ def apply_merrl_lora(
     target_modules: Optional[Sequence[str]] = None,
     gradient_checkpointing: bool = True,
 ) -> Any:
-    """Attach LoRA adapters to attention q/k/v/o and FFN gate/up/down projections (Table B.3)."""
     from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
 
     if getattr(model, "is_loaded_in_4bit", False):

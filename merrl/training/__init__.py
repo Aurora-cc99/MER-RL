@@ -1,5 +1,3 @@
-"""Training pipeline for MER-RL: Token-Masked SFT, 4D Verifiable Rewards, RPGPO, and CGPR."""
-
 from __future__ import annotations
 
 from .cgpr import CGPRPair, CGPRTrainer, compute_cgpr_loss, mine_cross_group_pairs

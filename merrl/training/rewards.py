@@ -1,17 +1,3 @@
-"""Four-Dimensional Verifiable Reward, 3-Phase Cosine Schedule, and 6-Span Stage Rewards.
-
-Implements Section IV-A (Eqs. 12-16), Section IV-B (Eq. 17), Supplementary Appendix A.5
-(Eqs. A.12-A.13), and Supplementary Appendix B.2 (Eq. B.2 & Table B.2):
-  1. R_AU = [F_{sal} + lambda_{anc} Rec_{anc} - lambda_{rival} eta_{rival}]_+  (Eq. 12 & A.12)
-  2. R_acc = lambda_f I[e_hat = e_gt] + lambda_c I[phi(e_hat) = phi(e_gt)]     (Eq. 13)
-  3. R_format = (1/5) sum_{k=1}^5 b_{i,k}                                      (Eq. 13)
-  4. R_tilde_causal = lambda_G * q_i, where q_i = (1/3)(z_{P->M} + z_{M->C} + z_{CF})
-     and lambda_G = I[|G_c| > 0] min(1, exp(q_bar_c - q_bar_w))                (Eqs. 14-15)
-  5. Three-phase cosine-annealed schedule across 600 steps with 30-step smooth
-     transition windows [85, 115] and [305, 335]                               (Eq. B.2)
-  6. Stage reward decomposition R_{i,1}..R_{i,6} summing to R_i                (Eq. A.13).
-"""
-
 from __future__ import annotations
 
 import math
@@ -33,7 +19,6 @@ def _cosine_window_interp(
     alpha_start: float,
     alpha_end: float,
 ) -> float:
-    """Exact Eq. (B.2) cosine transition with zero endpoint derivatives."""
     if step <= n_start:
         return float(alpha_start)
     if step >= n_end:
@@ -47,13 +32,6 @@ def scheduled_reward_weights(
     step: int,
     cfg: Optional[RewardConfig] = None,
 ) -> Dict[str, float]:
-    """Evaluate 3-phase cosine-annealed weights (alpha_au, alpha_acc, alpha_fmt, alpha_cau).
-
-    Matches Table B.2 and Eq. (B.2):
-      - Phase 1 (0..100, window 85..115):   (0.05, 0.40, 0.45, 0.10)
-      - Phase 2 (100..320, window 305..335): (0.50, 0.20, 0.10, 0.20)
-      - Phase 3 (320..600):                  (0.25, 0.20, 0.05, 0.50)
-    """
     rcfg = cfg or RewardConfig()
     p1 = rcfg.phase_1_weights.as_dict()
     p2 = rcfg.phase_2_weights.as_dict()
@@ -79,7 +57,6 @@ def scheduled_reward_weights(
 
 @dataclass
 class SampleRewardBreakdown:
-    """Four-dimensional verifiable reward and 6-span stage breakdown for one rollout y_i."""
 
     r_au: float = 0.0
     r_acc: float = 0.0
@@ -103,7 +80,6 @@ class SampleRewardBreakdown:
 
 @dataclass
 class GroupRewardEvaluation:
-    """Group-level reward evaluation over G responses {y_i}_{i=1}^G."""
 
     breakdowns: List[SampleRewardBreakdown]
     lambda_group: float
@@ -115,7 +91,6 @@ class GroupRewardEvaluation:
 
 
 class VerifiableRewardEngine:
-    """Computes the four verifiable rewards and 6-span stage rewards of RPGPO."""
 
     def __init__(
         self,
@@ -128,7 +103,6 @@ class VerifiableRewardEngine:
         self.gamma_leak = float(gamma_leak)
 
     def _salience_mass(self, aus: Set[str], gt_emotion: str) -> float:
-        """Salience mass psi(X) = sum_{a in X} s(a, e_gt) P(a | e_gt) (Eq. A.12)."""
         if gt_emotion not in ADJUDICATED_EMOTIONS:
             return float(len(aus))
         return sum(
@@ -143,7 +117,6 @@ class VerifiableRewardEngine:
         gt_emotion: str,
         eps: float = 1e-8,
     ) -> float:
-        """Compute R_{AU} = [F_{sal} + lambda_{anc} Rec_{anc} - lambda_{rival} eta_{rival}]_+ (Eq. 12)."""
         a_hat = {canonical_au_code(a) for a in pred_aus if canonical_au_code(a)}
         a_gt = {canonical_au_code(a) for a in gt_aus if canonical_au_code(a)}
 
@@ -187,7 +160,6 @@ class VerifiableRewardEngine:
         counterfactual_max_overrides: Optional[Sequence[Optional[float]]] = None,
         eps: float = 1e-8,
     ) -> GroupRewardEvaluation:
-        """Evaluate G candidate responses for one prompt and calibrate causal coherence."""
         gt_fine = (gt_emotion or "other").strip().lower()
         gt_coarse = self.maumg.coarse_of(gt_fine)
         a_m = {canonical_au_code(a) or a for a in motion_supported_aus}
@@ -220,7 +192,6 @@ class VerifiableRewardEngine:
             act_aus = qta.activated_aus
             r_au = self.compute_au_reward(act_aus, gt_aus, gt_fine, eps=eps)
 
-            # Three binary inter-layer verifiers (Eq. 14)
             act_set = {canonical_au_code(a) or a for a in act_aus}
             if act_set:
                 total_sal = sum(self.maumg.salience_weight(a, e_hat) for a in act_set)
@@ -230,7 +201,6 @@ class VerifiableRewardEngine:
                 z_pm = int(e_hat == "other" and not a_m)
 
             e_route = qta.routed_emotion
-            # Strict label-free M->C layer-transition verifier z_{M->C} = I[e_hat_i = e_route_i] (Eq. 14)
             z_mc = int(bool(e_route) and (e_hat == e_route))
 
             delta_max = qta.delta_p_max
@@ -258,7 +228,6 @@ class VerifiableRewardEngine:
             )
             partial_list.append((qta, bd))
 
-        # Group-level correctness calibration of causal coherence (Eq. 15)
         correct_qs = [bd.q_base for _, bd in partial_list if bd.is_correct_fine]
         wrong_qs = [bd.q_base for _, bd in partial_list if not bd.is_correct_fine]
         q_bar_c = float(np.mean(correct_qs)) if correct_qs else 0.0
@@ -287,7 +256,6 @@ class VerifiableRewardEngine:
             )
             bd.total_reward = round(float(total_r), 5)
 
-            # Transition factors chi_{i,1}..chi_{i,5} leaving spans 1..5 (Section IV-B)
             chi_1 = 1.0 if bd.z_p_to_m == 1 else self.gamma_leak
             chi_2 = 1.0 if bd.z_m_to_c == 1 else self.gamma_leak
             chi_3 = 1.0 if bd.z_cf == 1 else self.gamma_leak
@@ -295,7 +263,6 @@ class VerifiableRewardEngine:
             chi_5 = 1.0
             bd.transition_factors = [chi_1, chi_2, chi_3, chi_4, chi_5]
 
-            # Six-span stage rewards R_{i,1}..R_{i,6} (Supplementary Eq. A.13)
             fmt_share = (1.0 / 6.0) * a_fmt * bd.r_format
             r_1 = fmt_share
             r_2 = fmt_share + a_au * bd.r_au + (1.0 / 3.0) * a_cau * lambda_g * bd.z_p_to_m

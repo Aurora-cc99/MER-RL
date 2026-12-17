@@ -1,19 +1,3 @@
-"""Expert-Description: Two-phase 29-ROI optical-flow records, motion credibility, and L_flow.
-
-Implements Section III-B (Eq. 1) and Supplementary Appendix A.2 (Eqs. A.5-A.6):
-  1. Two-phase optical flow v_p(x), p in {"rise", "fall"} (onset->apex and apex->offset)
-     with SVD rigid head-motion compensation over stable landmarks.
-  2. Partition over N_ROI = 29 FACS ROIs:
-       m_{p,r} = (1 / |ROI_r|) sum ||v_p(x)||_2,
-       c_{p,r} = ||v_bar_{p,r}||_2 / (|ROI_r| m_{p,r} + eps),
-       theta_{p,r} = atan2(-v_bar^y_{p,r}, v_bar^x_{p,r}) mod 360 deg  (Eq. A.5)
-  3. Compass quantizer Dir(theta) (8 x 45 deg sectors), magnitude tiers at {0.15, 0.30, 0.80} px,
-     coherence tiers at {0.35, 0.65}, and direction-fit deviation at {35 deg, 70 deg}.
-  4. Monotone credibilities kappa^m_{p,r}, kappa^c_{p,r}, kappa^f_{p,r,a} -> AU motion
-     credibility kappa_a and motion-supported set A_m = {a : kappa_a > tau_obs} (Eq. 1).
-  5. Dynamic token encoder Y^{dynamic} in R^{58 x F_d} and optical-flow description loss L_flow (Eq. A.6).
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -57,7 +41,6 @@ def detect_68_landmarks(
     image_rgb: np.ndarray,
     dlib_predictor_path: str = "",
 ) -> Optional[np.ndarray]:
-    """Detect 68 facial landmarks using dlib when `dlib_predictor_path` is configured."""
     pred_path = (dlib_predictor_path or "").strip()
     if not pred_path or not Path(pred_path).is_file():
         return None
@@ -86,7 +69,6 @@ def detect_68_landmarks(
 
 
 class MEFlowNetExtractor:
-    """Wrapper around vendored `third_party/MELLM-main/MELLM_pipeline` MEFlowNet."""
 
     def __init__(
         self,
@@ -127,11 +109,10 @@ class MEFlowNetExtractor:
 
     @torch.no_grad()
     def compute_expression_flow(self, src_rgb: np.ndarray, dst_rgb: np.ndarray) -> np.ndarray:
-        """Return head-motion-compensated expression optical flow [H, W, 2] from MEFlowNet."""
         img1 = torch.from_numpy(src_rgb).float().permute(2, 0, 1).unsqueeze(0).to(self.device)
         img2 = torch.from_numpy(dst_rgb).float().permute(2, 0, 1).unsqueeze(0).to(self.device)
         outputs = self.model(img1, img2)
-        expr_flow = outputs["expression_flow"][-1][0]  # [2, H, W]
+        expr_flow = outputs["expression_flow"][-1][0]
         return expr_flow.permute(1, 2, 0).detach().cpu().numpy().astype(np.float32)
 
 
@@ -140,10 +121,6 @@ def build_29_roi_boxes(
     width: int,
     height: int,
 ) -> Dict[int, Tuple[int, int, int, int]]:
-    """Build 1-based bounding boxes for the 29 FACS ROIs from 68-point facial landmarks.
-
-    Falls back to a normalized anatomical facial grid when landmarks are unavailable.
-    """
     pts: Optional[np.ndarray] = None
     if landmarks_68 is not None:
         arr = np.asarray(landmarks_68, dtype=np.float64)
@@ -197,7 +174,6 @@ def build_29_roi_boxes(
             boxes[r_idx] = (x1, y1, x2, y2)
         return boxes
 
-    # Nominal proportional grid fallback when dlib landmarks are absent
     nominal_uv: Dict[int, Tuple[float, float]] = {
         1: (0.30, 0.40), 2: (0.35, 0.41), 3: (0.40, 0.40),
         4: (0.60, 0.40), 5: (0.65, 0.41), 6: (0.70, 0.40),
@@ -227,7 +203,6 @@ def compensate_rigid_head_flow(
     landmarks_src: Optional[np.ndarray] = None,
     landmarks_dst: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Subtract pixel-wise Procrustes similarity rigid head motion (scale, rotation, translation)."""
     out = np.array(flow, dtype=np.float32, copy=True)
     h, w = out.shape[:2]
     if (
@@ -254,12 +229,11 @@ def compensate_rigid_head_flow(
             xs, ys = np.meshgrid(
                 np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32)
             )
-            coords = np.stack([xs, ys], axis=-1)  # [H, W, 2]
+            coords = np.stack([xs, ys], axis=-1)
             warped = scale * (coords @ rot.T.astype(np.float32)) + trans.astype(np.float32)
             rigid_flow = warped - coords
             return out - rigid_flow
 
-    # Median nose-bridge global translation fallback when landmarks are unavailable
     bridge = out[int(0.35 * h) : int(0.50 * h), int(0.46 * w) : int(0.54 * w)]
     if bridge.size >= 8:
         out[..., 0] -= float(np.median(bridge[..., 0]))
@@ -277,12 +251,6 @@ def compute_two_phase_flow(
     method: str = "meflownet",
     paths_cfg: Optional[PathsConfig] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute onset-to-apex (rise) and apex-to-offset (fall) dense optical flow.
-
-    Uses vendored MEFlowNet when `method == 'meflownet'` and `paths_cfg.meflownet_ckpt`
-    is configured locally; otherwise falls back cleanly to TV-L1 or Farneback + Procrustes
-    rigid head-motion subtraction.
-    """
     import cv2
 
     meflow_ckpt = (paths_cfg.meflownet_ckpt if paths_cfg else "") or ""
@@ -334,7 +302,6 @@ def compute_two_phase_flow(
 
 
 class ExpertDescriptionAnalyzer:
-    """Computes ROI motion records o_{p,r}, monotone credibilities, and A_m (Eq. 1 & Eq. A.5)."""
 
     def __init__(self, config: Optional[EvidenceConfig] = None, maumg: Optional[MAUMGGuide] = None) -> None:
         self.cfg = config or EvidenceConfig()
@@ -355,7 +322,6 @@ class ExpertDescriptionAnalyzer:
         return "High"
 
     def magnitude_credibility(self, mag_px: float) -> float:
-        """Monotone magnitude credibility kappa^m_{p,r} in [0, 1] thresholded at {0.15, 0.30, 0.80} px."""
         if mag_px <= 0.02:
             return 0.0
         if mag_px <= self.cfg.mag_gate_px:
@@ -373,7 +339,6 @@ class ExpertDescriptionAnalyzer:
         return round(min(1.0, 0.90 + 0.10 * min(1.0, (mag_px - self.cfg.mag_macro_px) / 0.40)), 4)
 
     def coherence_credibility(self, coh: float) -> float:
-        """Monotone coherence credibility kappa^c_{p,r} in [0, 1] thresholded at {0.35, 0.65}."""
         coh = float(np.clip(coh, 0.0, 1.0))
         if coh < self.cfg.coh_low:
             return round(0.25 * (coh / max(self.cfg.coh_low, 1e-6)), 4)
@@ -390,7 +355,6 @@ class ExpertDescriptionAnalyzer:
         roi_boxes: Dict[int, Tuple[int, int, int, int]],
         eps: float = 1e-8,
     ) -> List[PhaseROIMotionRecord]:
-        """Compute 29-ROI records o_{p,r} for one optical-flow phase via Eq. (A.5)."""
         records: List[PhaseROIMotionRecord] = []
         for r_idx in range(1, N_ROI + 1):
             roi_key = INDEX_TO_ROI[r_idx]
@@ -472,7 +436,6 @@ class ExpertDescriptionAnalyzer:
         self,
         records: Sequence[PhaseROIMotionRecord],
     ) -> Tuple[Dict[str, float], Set[str]]:
-        """Compute kappa_a and motion-supported AU set A_m = {a : kappa_a > tau_obs} (Eq. 1)."""
         lookup: Dict[Tuple[str, int], PhaseROIMotionRecord] = {
             (rec.phase, rec.roi): rec for rec in records
         }
@@ -503,7 +466,6 @@ class ExpertDescriptionAnalyzer:
         return credibilities, supported
 
     def records_to_feature_tensor(self, records: Sequence[PhaseROIMotionRecord]) -> torch.Tensor:
-        """Pack 2 x 29 = 58 phase-ROI records into [58, 8] numerical descriptors."""
         lookup = {(r.phase, r.roi): r for r in records}
         rows = np.zeros((2 * N_ROI, 8), dtype=np.float32)
         idx = 0
@@ -527,7 +489,6 @@ class ExpertDescriptionAnalyzer:
 
 
 class ExpertDescriptionModule(nn.Module):
-    """Neural dynamic token encoder producing Y^{dynamic} in R^{58 x F_d} and L_flow (Eq. A.6)."""
 
     def __init__(self, config: Optional[EvidenceConfig] = None) -> None:
         super().__init__()
@@ -542,14 +503,12 @@ class ExpertDescriptionModule(nn.Module):
             nn.Linear(self.dyn_dim, self.dyn_dim),
             nn.LayerNorm(self.dyn_dim),
         )
-        # Attribute heads for optical-flow description supervision L_flow (Eq. A.6)
-        self.sector_head = nn.Linear(self.dyn_dim, 8)     # 8 compass trend sectors
-        self.angle_head = nn.Linear(self.dyn_dim, 2)      # (sin theta, cos theta)
-        self.energy_head = nn.Linear(self.dyn_dim, 1)     # predicted kappa^m in [0, 1]
-        self.coherence_head = nn.Linear(self.dyn_dim, 1)  # predicted c_{p,r} in [0, 1]
+        self.sector_head = nn.Linear(self.dyn_dim, 8)
+        self.angle_head = nn.Linear(self.dyn_dim, 2)
+        self.energy_head = nn.Linear(self.dyn_dim, 1)
+        self.coherence_head = nn.Linear(self.dyn_dim, 1)
 
     def forward(self, raw_descriptors: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        """Encode [B, 58, 8] phase-ROI motion tensors into Y^{dynamic} [B, 58, F_d]."""
         y_dyn = self.encoder(raw_descriptors)
         preds = {
             "sector_logits": self.sector_head(y_dyn),
@@ -565,9 +524,7 @@ class ExpertDescriptionModule(nn.Module):
         raw_descriptors: torch.Tensor,
         eps: float = 1e-6,
     ) -> torch.Tensor:
-        """Compute L_flow = -(1/|Omega|) sum log(S_trend^{w_T} S_energy^{w_E} S_cons^{w_C} + eps) (Eq. A.6)."""
         w_cfg = self.cfg.flow_loss_weights
-        # Extract ground-truth attributes from raw_descriptors [B, 58, 8]
         gt_mag = raw_descriptors[..., 2]
         gt_sin = raw_descriptors[..., 3]
         gt_cos = raw_descriptors[..., 4]
@@ -575,7 +532,6 @@ class ExpertDescriptionModule(nn.Module):
         gt_km = raw_descriptors[..., 6]
 
         gt_angle_deg = (torch.rad2deg(torch.atan2(gt_sin, gt_cos)) + 360.0) % 360.0
-        # 8-sector target index
         sector_idx = (((gt_angle_deg + 22.5) % 360.0) // 45.0).long().clamp(0, 7)
 
         sector_probs = torch.softmax(preds["sector_logits"].float(), dim=-1)
@@ -604,7 +560,6 @@ class ExpertDescriptionModule(nn.Module):
         fit_kernel = torch.exp(-(1.0 - cos_diff) / 0.50)
         s_cons = (0.5 * (coh_kernel + fit_kernel)).clamp(min=eps, max=1.0)
 
-        # Weighted log-product over valid phase-ROI pairs Omega (or all 58 when none exceed gate)
         valid_mask = (gt_mag > 0.02).float()
         if float(valid_mask.sum().item()) < 1.0:
             valid_mask = torch.ones_like(gt_mag)
@@ -622,16 +577,11 @@ class ExpertDescriptionModule(nn.Module):
         preds: Dict[str, torch.Tensor],
         au: str,
     ) -> torch.Tensor:
-        """Compute smooth direction-fit kappa^f_hat in (0, 1] for AU `au` from predicted angle_vec.
-
-        Used by Algorithm 1 Phase 2 (`S_auth` smooth in W and kappa^f) so `L_causal`
-        propagates gradients into ExpertDescriptionModule as well as U_Q, U_K, and projectors.
-        """
         rois = linked_rois_of(au, include_secondary=False) or linked_rois_of(au, True)
         sectors = AU_CANONICAL_DIRS.get(au, (90.0,))
-        angle_vec = preds["angle_vec"][0]  # [58, 2] -> (sin, cos)
+        angle_vec = preds["angle_vec"][0]
         roi_indices = [r - 1 for r in rois] + [N_ROI + (r - 1) for r in rois]
-        pred_vecs = angle_vec[roi_indices]  # [M, 2]
+        pred_vecs = angle_vec[roi_indices]
 
         best_sims: List[torch.Tensor] = []
         for ref_deg in sectors:
@@ -641,9 +591,9 @@ class ExpertDescriptionModule(nn.Module):
                 device=angle_vec.device,
                 dtype=angle_vec.dtype,
             )
-            cos_sim = (pred_vecs * ref_v).sum(dim=-1)  # [-1, 1]
+            cos_sim = (pred_vecs * ref_v).sum(dim=-1)
             best_sims.append(0.5 * (1.0 + cos_sim))
-        stacked = torch.stack(best_sims, dim=0).amax(dim=0)  # [M]
+        stacked = torch.stack(best_sims, dim=0).amax(dim=0)
         return stacked.mean().clamp(0.05, 1.0)
 
 

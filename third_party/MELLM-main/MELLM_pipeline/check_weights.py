@@ -1,4 +1,3 @@
-"""Weight integrity checker for MEFlowNet checkpoint files."""
 import os
 import sys
 

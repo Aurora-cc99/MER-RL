@@ -1,17 +1,3 @@
-"""Multi-dimensional AU Motion Guide (MAUMG) with strict fold-isolated estimation.
-
-Implements Supplementary Appendix A.1 (Eq. A.1, Table A.1, Table A.2) and
-Proposition 1 (Appendix B.1, Eq. B.1):
-  - Diagnostic probabilities P(a | e) = n(e, a) / n(e) estimated strictly on each
-    training fold (with fallback to Table A.1 priors when no training fold is supplied).
-  - Partitioning into anchor A^+_e (P > tau_anc = 0.30), contextual A^0_e
-    (tau_ctx = 0.10 < P <= 0.30), and noise A^-_e (P <= 0.10) sets.
-  - Salience weights s(a, e) in {s_anchor = 3.0, s_ctx = 1.0, s_noise = 0.1}.
-  - Fold-estimated AU motion thresholds tau^m_a, saturation magnitudes tau^sat_a,
-    population AU co-occurrence matrix F^{pop} (Eq. A.3), and anatomical DAG prior
-    W^{(0)} without emotion-to-AU edges (Eq. 5 & Appendix A.3).
-"""
-
 from __future__ import annotations
 
 import json
@@ -50,7 +36,6 @@ COARSE_CANDIDATES: Dict[str, Tuple[str, ...]] = {
     "negative": ("anger", "disgust", "sadness", "fear", "contempt", "repression"),
 }
 
-# Canonical MC-layer emotion prototypes A_{proto}(e) from Supplementary Table A.2
 EMOTION_PROTOTYPES: Dict[str, Tuple[str, ...]] = {
     "happiness": ("AU6", "AU12"),
     "surprise": ("AU1", "AU2", "AU5"),
@@ -63,8 +48,6 @@ EMOTION_PROTOTYPES: Dict[str, Tuple[str, ...]] = {
     "other": (),
 }
 
-# Exact P(a | e) diagnostic probability table from Supplementary Table A.1
-# Columns: (happiness, surprise, disgust, anger, fear, sadness, contempt, repression)
 _TABLE_A1_ROWS: Dict[str, Tuple[float, float, float, float, float, float, float, float]] = {
     "AU1": (0.029, 0.680, 0.022, 0.045, 0.113, 0.082, 0.044, 0.000),
     "AU2": (0.018, 0.704, 0.014, 0.017, 0.048, 0.018, 0.055, 0.000),
@@ -92,7 +75,6 @@ DEFAULT_DIAGNOSTIC_PROB: Dict[str, Dict[str, float]] = {
     for col_idx, emo in enumerate(ADJUDICATED_EMOTIONS)
 }
 
-# Default AU magnitude thresholds tau^m_a and saturation thresholds tau^sat_a (in pixels)
 DEFAULT_TAU_MAG: Dict[str, float] = {
     "AU1": 0.20,
     "AU2": 0.20,
@@ -144,11 +126,6 @@ def noise_suppression_ratio(
     s_anchor: float = 3.0,
     s_noise: float = 0.1,
 ) -> float:
-    """Proposition 1 (Appendix B.1, Eq. B.1): Noise-AU suppression ratio zeta.
-
-    For n_anc = 2 and n_noise = 4 under default weights (3.0, 0.1),
-    zeta = (30 * 2 + 4) / (2 + 4) = 64 / 6 >= 10.6667.
-    """
     if n_anc + n_noise <= 0 or s_noise <= 0:
         return 1.0
     numerator = s_anchor * n_anc + s_noise * n_noise
@@ -158,7 +135,6 @@ def noise_suppression_ratio(
 
 @dataclass
 class MAUMGGuide:
-    """Fold-isolated Multi-dimensional AU Motion Guide (MAUMG)."""
 
     config: MAUMGConfig = field(default_factory=MAUMGConfig)
     p_au_given_emo: Dict[str, Dict[str, float]] = field(default_factory=dict)
@@ -214,10 +190,6 @@ class MAUMGGuide:
         laplace_prior_weight: float = 3.0,
         roi_magnitudes: Optional[Dict[str, List[float]]] = None,
     ) -> "MAUMGGuide":
-        """Estimate MAUMG P(a | e), F^{pop}, W^{(0)}, and thresholds strictly on train_samples.
-
-        Held-out test samples NEVER enter this estimation (Supplementary Section B.3).
-        """
         cfg = config or MAUMGConfig()
         emo_counts: Dict[str, int] = {e: 0 for e in ADJUDICATED_EMOTIONS}
         emo_au_counts: Dict[str, Dict[str, int]] = {
@@ -257,7 +229,6 @@ class MAUMGGuide:
             for au in ALL_19_AUS:
                 prior_p = DEFAULT_DIAGNOSTIC_PROB[emo][au]
                 if n_e > 0:
-                    # Smoothed empirical fold estimate P(a | e) = n(e, a) / n(e)
                     emp_p = (emo_au_counts[emo][au] + laplace_prior_weight * prior_p) / (
                         n_e + laplace_prior_weight
                     )
@@ -265,7 +236,6 @@ class MAUMGGuide:
                 else:
                     p_table[emo][au] = prior_p
 
-        # Co-occurrence matrix F^{pop} (symmetric normalized conditional co-activation)
         f_pop = np.zeros((n_au, n_au), dtype=np.float32)
         for i in range(n_au):
             for j in range(n_au):
@@ -283,7 +253,6 @@ class MAUMGGuide:
         if valid_samples > 0 and float(f_pop.sum()) > 0:
             guide.co_occurrence_prior = 0.7 * f_pop + 0.3 * guide._default_co_occurrence_matrix()
 
-        # Fold-estimated directed prior W^{(0)} among AUs
         edge_prior = guide._default_au_edge_prior()
         for i, u in enumerate(ALL_19_AUS):
             for j, v in enumerate(ALL_19_AUS):
@@ -296,7 +265,6 @@ class MAUMGGuide:
                     )
         guide.au_edge_prior = edge_prior
 
-        # Optional fold-estimated magnitude thresholds from training optical-flow magnitudes
         if roi_magnitudes:
             for au, mags in roi_magnitudes.items():
                 code = canonical_au_code(au)
@@ -316,7 +284,6 @@ class MAUMGGuide:
         return float(self.p_au_given_emo.get(emo, {}).get(code, 0.0))
 
     def prior_strength(self, emotion: str, au: str) -> float:
-        """Prior strength xi_{e, a} normalized across anchors/contextual AUs of emotion e."""
         p = self.prob(au, emotion)
         emo = (emotion or "").strip().lower()
         probs = self.p_au_given_emo.get(emo, {})
@@ -324,7 +291,6 @@ class MAUMGGuide:
         return round(float(p / max(max_p, 1e-6)), 4)
 
     def partition(self, emotion: str) -> Tuple[Set[str], Set[str], Set[str]]:
-        """Return (A^+_e, A^0_e, A^-_e) per Eq. (A.1)."""
         emo = (emotion or "").strip().lower()
         if emo not in self.p_au_given_emo:
             return set(), set(), set(ALL_19_AUS)
@@ -360,7 +326,6 @@ class MAUMGGuide:
         return "noise"
 
     def max_salience_class(self, au: str, candidate_emotions: Optional[Iterable[str]] = None) -> str:
-        """Highest salience tier of AU across candidate emotions (used at L1 before routing)."""
         emotions = list(candidate_emotions or ADJUDICATED_EMOTIONS)
         tiers = {self.salience_class(au, e) for e in emotions}
         if "anchor" in tiers:
@@ -370,7 +335,6 @@ class MAUMGGuide:
         return "noise"
 
     def salience_weight(self, au: str, emotion: str) -> float:
-        """Salience weight s(a, e) in {3.0, 1.0, 0.1} (Eq. A.1)."""
         tier = self.salience_class(au, emotion)
         if tier == "anchor":
             return float(self.config.s_anchor)
@@ -387,7 +351,6 @@ class MAUMGGuide:
         return EMOTION_COARSE_MAP.get(emo, "negative")
 
     def phase_roi_links(self, au: str, include_secondary: bool = True) -> List[Tuple[str, int]]:
-        """Phase-ROI pairs Omega_a linked to AU a by MAUMG (Eq. 1)."""
         code = canonical_au_code(au) or au
         rois = linked_rois_of(code, include_secondary=include_secondary)
         pref = AU_PREFERRED_PHASE.get(code, "rise")
@@ -396,12 +359,8 @@ class MAUMGGuide:
         return pairs
 
     def build_dag_prior_matrix(self, active_aus: Sequence[str], target_emotion: str) -> np.ndarray:
-        """Construct prior adjacency W^{(0)} over V = A_hat U {e_route} (Eq. 5 & Appendix A.3).
-
-        Note: Emotion-to-AU edges are strictly forbidden (-1e9 / -inf) to enforce anatomical directionality.
-        """
         nodes = [canonical_au_code(a) or a for a in active_aus]
-        n_total = len(nodes) + 1  # last index = target_emotion
+        n_total = len(nodes) + 1
         w0 = np.zeros((n_total, n_total), dtype=np.float32)
         emo_idx = n_total - 1
 
@@ -410,15 +369,12 @@ class MAUMGGuide:
                 if i == j:
                     w0[i, j] = 0.0
                 else:
-                    # Enforce forward topological bias from upper/anchor to lower/contextual AUs
                     base_w = self.au_edge_prior.get((u, v), -0.15)
                     if int(u[2:]) > int(v[2:]) and base_w > 0:
                         base_w *= 0.35
                     w0[i, j] = float(base_w)
-            # AU -> emotion prior strength
             p_ue = self.prob(u, target_emotion)
             w0[i, emo_idx] = float(2.0 * p_ue - 0.20)
-            # Emotion -> AU strictly blocked (W^{(0)}_{e_route, u} = -inf)
             w0[emo_idx, i] = -1e4
         w0[emo_idx, emo_idx] = 0.0
         return w0

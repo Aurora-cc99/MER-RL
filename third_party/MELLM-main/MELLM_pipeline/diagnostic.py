@@ -1,4 +1,3 @@
-"""MEFlowNet diagnostic utilities for verifying model outputs."""
 import sys
 import os
 

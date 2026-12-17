@@ -1,61 +1,13 @@
-"""Data augmentation utilities for MEFlowNet training."""
-
-
+        
 
 
         
 
 
-
-
-
-
-
-
-
-
-
         
 
 
-
-
-
-
         
-
-
-
-
-
-
-
-
-        
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 import io
@@ -323,24 +275,5 @@ def preprocess_pair(
     lm_n_t = torch.from_numpy(lm_n_rs).float()
     lm_e_t = torch.from_numpy(lm_e_rs).float()
     return img_n_rs.to(device)*255.0, img_e_rs.to(device)*255.0, lm_n_t.to(device), lm_e_t.to(device), facial_flow_rs.to(device), head_flow_rs.to(device)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 

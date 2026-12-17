@@ -1,12 +1,3 @@
-"""Loaders, emotion taxonomies, and fold generators for the five ME benchmarks.
-
-Implements Section V-A and Supplementary Section B.3:
-  - Benchmarks: CASME II (255), SAMM (159), CAS(ME)^3 Part A (943),
-    DFME-Train (1,856 total / 1,118 seven-class subset), DFME-Test-A (474),
-    DFME-Test-B (299), and 4DME (267) -> 4,253 total instances in ME-ECIS.
-  - Strict fold isolation: LOSO, LODO, Unseen cross-dataset, and DFME Train -> Test-A/B.
-"""
-
 from __future__ import annotations
 
 import csv
@@ -33,7 +24,6 @@ from .paths import (
 
 LOGGER = logging.getLogger(__name__)
 
-# Benchmark-specific fine-grained taxonomies matching Tables I, III, IV, V
 BENCHMARK_TAXONOMIES: Dict[str, Dict[str, Tuple[str, ...]]] = {
     "casme2": {
         "3class": COARSE_EMOTIONS,
@@ -115,7 +105,6 @@ _LABEL_SYNONYMS: Dict[str, str] = {
 
 
 def canonicalize_emotion(raw: str) -> Tuple[str, str]:
-    """Map raw dataset emotion string to (fine_label, coarse_label)."""
     cleaned = (raw or "").strip().lower().replace("-", "_").replace(" ", "_")
     fine = _LABEL_SYNONYMS.get(cleaned, "other")
     if fine not in ALL_FINE_EMOTIONS:
@@ -132,7 +121,6 @@ def normalize_emotion_for_protocol(
     benchmark: str,
     task_classes: str = "3class",
 ) -> str:
-    """Project canonical prediction/reference into the target benchmark class space."""
     if task_classes == "3class":
         if coarse_label in COARSE_EMOTIONS:
             return coarse_label
@@ -148,7 +136,6 @@ def normalize_emotion_for_protocol(
 
 
 def parse_au_annotation(raw: object) -> List[str]:
-    """Parse FACS AU strings such as '4+7+10', 'L12+R14', 'AU1, AU2' into sorted AU codes."""
     if raw is None:
         return []
     text = str(raw).strip().replace("＋", "+").replace("，", ",").replace("/", "+")
@@ -178,7 +165,6 @@ def parse_au_annotation(raw: object) -> List[str]:
 
 
 def core_12_au_vector(aus: Sequence[str]) -> np.ndarray:
-    """Binary indicator vector y^{AU} in {0, 1}^{12} over the 12 core evaluated AUs."""
     base_set = {
         f"AU{int(''.join(ch for ch in str(a) if ch.isdigit()))}"
         for a in aus
@@ -188,7 +174,6 @@ def core_12_au_vector(aus: Sequence[str]) -> np.ndarray:
 
 
 def all_19_au_vector(aus: Sequence[str]) -> np.ndarray:
-    """Binary indicator vector y^{AU} in {0, 1}^{19} over the full 19-AU MAUMG inventory."""
     base_set = {
         f"AU{int(''.join(ch for ch in str(a) if ch.isdigit()))}"
         for a in aus
@@ -199,7 +184,6 @@ def all_19_au_vector(aus: Sequence[str]) -> np.ndarray:
 
 @dataclass
 class DatasetBundle:
-    """Loaded benchmark dataset with subject-level indexing."""
 
     source: str
     samples: List[MESample] = field(default_factory=list)
@@ -247,7 +231,6 @@ def _read_tabular_rows(label_file: Path) -> List[Dict[str, Any]]:
         all_rows = list(ws.iter_rows(values_only=True))
         if not all_rows:
             return []
-        # Auto-detect actual header row (official SAMM spreadsheets place 13 title rows above headers)
         header_markers = {"subject", "filename", "onset", "onset frame", "onsetframe", "clip", "video"}
         header_row_idx = 0
         for r_idx, row in enumerate(all_rows[:25]):
@@ -272,7 +255,6 @@ def _read_tabular_rows(label_file: Path) -> List[Dict[str, Any]]:
 
 
 def _parse_frame_int(raw: Any, fallback: Optional[int] = None) -> Optional[int]:
-    """Parse integer frame index safely, tolerating '/', '-', 'NaN', or float strings."""
     if raw is None:
         return fallback
     text = str(raw).strip()
@@ -286,7 +268,6 @@ def _parse_frame_int(raw: Any, fallback: Optional[int] = None) -> Optional[int]:
 
 
 def _resolve_clip_rel_dir(source: str, subject: str, clip: str, frame_root: Path) -> str:
-    """Resolve dataset-specific relative clip directory (CASME II subXX, CAS(ME)^3 color, SAMM)."""
     candidates: List[str] = []
     if source == "casme2":
         sub_norm = subject if subject.lower().startswith("sub") else f"sub{int(subject):02d}" if subject.isdigit() else f"sub{subject}"
@@ -320,7 +301,6 @@ def load_benchmark(
     seven_class_only: bool = False,
     exclude_composite_4dme: bool = True,
 ) -> DatasetBundle:
-    """Load a benchmark source from configured local annotation and frame directories."""
     label_file = resolve_dataset_label_file(source, paths_cfg)
     if not label_file.is_file():
         raise DatasetPathError(f"Annotation file does not exist: {label_file}")
@@ -348,7 +328,6 @@ def load_benchmark(
         offset = _parse_frame_int(offset_raw, fallback=onset)
         if offset is None or offset < onset:
             offset = onset
-        # Official CASME II / CAS(ME)^3 spreadsheets occasionally mark Apex as '/'; use midpoint
         apex = _parse_frame_int(apex_raw, fallback=(onset + offset) // 2)
         if apex is None or not (onset <= apex <= max(onset, offset)):
             apex = (onset + offset) // 2
@@ -360,7 +339,6 @@ def load_benchmark(
                 "other",
             )
         ).strip()
-        # Supplementary Fig. 1: Composite-label samples in 4DME are excluded from standard single-label protocol
         if exclude_composite_4dme and source == "4dme" and ("+" in raw_emo or "/" in raw_emo):
             continue
 
@@ -405,10 +383,6 @@ def load_benchmark(
 
 
 def loso_splits(bundle: DatasetBundle) -> List[Tuple[str, List[MESample], List[MESample]]]:
-    """Strict Leave-One-Subject-Out (LOSO) fold generator.
-
-    Returns [(held_out_subject, train_samples, test_samples), ...].
-    """
     folds: List[Tuple[str, List[MESample], List[MESample]]] = []
     for subj in bundle.subjects():
         test_fold = [s for s in bundle.samples if s.subject == subj]
@@ -421,7 +395,6 @@ def loso_splits(bundle: DatasetBundle) -> List[Tuple[str, List[MESample], List[M
 def lodo_splits(
     bundles: Sequence[DatasetBundle],
 ) -> List[Tuple[str, List[MESample], List[MESample]]]:
-    """Strict Leave-One-Dataset-Out (LODO) cross-dataset fold generator (Table II)."""
     if len(bundles) < 2:
         raise ValueError("LODO requires at least two DatasetBundles.")
     folds: List[Tuple[str, List[MESample], List[MESample]]] = []
@@ -436,7 +409,6 @@ def unseen_dataset_split(
     train_bundles: Sequence[DatasetBundle],
     target_bundle: DatasetBundle,
 ) -> Tuple[str, List[MESample], List[MESample]]:
-    """Strict unseen cross-dataset protocol excluding target_bundle from training."""
     target_name = target_bundle.source
     train_samples = [
         s for b in train_bundles if b.source != target_name for s in b.samples
@@ -449,7 +421,6 @@ def dfme_cross_domain_splits(
     dfme_test_a: Optional[DatasetBundle] = None,
     dfme_test_b: Optional[DatasetBundle] = None,
 ) -> Dict[str, Tuple[List[MESample], List[MESample]]]:
-    """Strict DFME Train -> Test-A / Test-B cross-domain splits (Table III)."""
     splits: Dict[str, Tuple[List[MESample], List[MESample]]] = {}
     if dfme_test_a is not None:
         splits["Test-A"] = (list(dfme_train.samples), list(dfme_test_a.samples))

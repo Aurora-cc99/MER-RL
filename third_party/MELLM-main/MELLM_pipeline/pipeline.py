@@ -1,4 +1,3 @@
-"""MEFlowNet optical-flow pipeline entry point."""
 import sys
 import argparse
 import os

@@ -1,10 +1,3 @@
-"""Build the ME-ECIS (4,253-instance) Q-T-A causal instruction corpus from configured local data.
-
-Supports loading precomputed two-phase optical-flow `.npy` tensors from `paths.flow_root`
-or computing them on the fly from `onset`, `apex`, and `offset` RGB frames via vendored
-`MEFlowNet` / `TV-L1` / `Farneback` with Procrustes rigid head-motion compensation.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -47,7 +40,6 @@ def extract_or_load_sample_motion(
     analyzer: ExpertDescriptionAnalyzer,
     cache_computed_flow: bool = True,
 ) -> List[PhaseROIMotionRecord]:
-    """Load cached two-phase flow or compute from onset/apex/offset frames on the fly."""
     flow_dir: Optional[Path] = None
     try:
         flow_dir = resolve_dataset_flow_dir(sample.dataset, cfg.paths)
@@ -60,7 +52,6 @@ def extract_or_load_sample_motion(
     except DatasetPathError:
         flow_dir = None
 
-    # Fallback: compute two-phase optical flow directly from onset/apex/offset RGB frames
     import cv2
 
     frame_root = resolve_dataset_frame_dir(sample.dataset, cfg.paths)
@@ -102,7 +93,7 @@ def extract_or_load_sample_motion(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="", help="Path to configs/mer_rl.yaml")
     parser.add_argument(
         "--sources",

@@ -1,4 +1,3 @@
-"""MEFlowNet inference helper tools."""
 import sys
 import math
 import argparse

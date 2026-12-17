@@ -1,4 +1,3 @@
-"""ROI combination layer for MEFlowNet facial-region flow."""
 import numpy as np
 import cv2
 
@@ -136,7 +135,6 @@ def draw_rois_on_image(image, rois, roi_size=5, line_thickness=1, text_scale=0.4
     return roi_dic
 
 
-
 def get_center(landmarks, indices):
     pts = landmarks[np.array(indices) - 1] 
     center = pts.mean(axis=0)
@@ -176,7 +174,6 @@ def draw_all_rois(landmarks, roi_size=15):
     roi_list = draw_roi(roi_list, right_wing_center, roi_size=roi_size + 5, color=(0,0,255), label="right_wing")
 
     return roi_list
-
 
 
 def get_center_of_indices(landmarks, indices):
@@ -270,7 +267,6 @@ def draw_mouth_rois_on_image(image, landmarks, roi_size=10, corner_shift=None):
 def face_scale_from_landmarks(landmarks):
     xs = landmarks[:,0]
     return float(xs.max() - xs.min())
-
 
 
 def crop_cheek_rois(image, landmarks, face_bbox=None,

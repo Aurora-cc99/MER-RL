@@ -1,44 +1,37 @@
-"""FACS 29-ROI anatomical definitions, ROI-AU assignments, and direction sectors.
-
-Implements the anatomical specifications of Supplementary Appendix A.1 (Table A.1)
-and Appendix A.2 (Expert-Description 29-ROI partition and circular deviation gates).
-"""
-
 from __future__ import annotations
 
 from typing import Dict, List, Optional, Sequence, Tuple
 
-# 29-region FACS partition aligned with Table A.1 primary (PRI) and secondary (SEC) ROI indices (1..29).
 ROI_ORDER: List[Tuple[str, str]] = [
-    ("left_eye_lower_left", "Left Lower Eyelid (Left Side)"),         # 1
-    ("left_eye_lower_center", "Left Lower Eyelid (Center)"),          # 2
-    ("left_eye_lower_right", "Left Lower Eyelid (Right Side)"),       # 3
-    ("right_eye_lower_left", "Right Lower Eyelid (Left Side)"),       # 4
-    ("right_eye_lower_center", "Right Lower Eyelid (Center)"),        # 5
-    ("right_eye_lower_right", "Right Lower Eyelid (Right Side)"),     # 6
-    ("left_eye_upper_left", "Left Upper Eyelid (Outer)"),             # 7
-    ("left_eye_upper_center", "Left Upper Eyelid (Inner)"),           # 8
-    ("left_eye_aperture", "Left Eye Aperture"),                       # 9
-    ("right_eye_aperture", "Right Eye Aperture"),                     # 10
-    ("right_eye_upper_inner", "Right Upper Eyelid (Inner)"),          # 11
-    ("right_eye_upper_outer", "Right Upper Eyelid (Outer)"),          # 12
-    ("left_outer_brow", "Left Outer Eyebrow"),                        # 13
-    ("left_inner_brow", "Left Inner Eyebrow"),                        # 14
-    ("right_outer_brow", "Right Outer Eyebrow"),                      # 15
-    ("right_inner_brow", "Right Inner Eyebrow"),                      # 16
-    ("left_cheek_nasal", "Left Cheek & Nasal Wing"),                  # 17
-    ("right_cheek_nasal", "Right Cheek & Nasal Wing"),                # 18
-    ("left_mouth_corner", "Left Mouth Corner"),                       # 19
-    ("right_mouth_corner", "Right Mouth Corner"),                     # 20
-    ("upper_lip_left", "Upper Lip (Left)"),                           # 21
-    ("upper_lip_right", "Upper Lip (Right)"),                         # 22
-    ("lip_margin_left", "Lip Margin (Left)"),                         # 23
-    ("lip_margin_right", "Lip Margin (Right)"),                       # 24
-    ("lower_lip_left", "Lower Lip (Left)"),                           # 25
-    ("lower_lip_right", "Lower Lip (Right)"),                         # 26
-    ("chin_left", "Chin Boss (Left)"),                                # 27
-    ("chin_right", "Chin Boss (Right)"),                              # 28
-    ("chin_center", "Chin Center"),                                   # 29
+    ("left_eye_lower_left", "Left Lower Eyelid (Left Side)"),
+    ("left_eye_lower_center", "Left Lower Eyelid (Center)"),
+    ("left_eye_lower_right", "Left Lower Eyelid (Right Side)"),
+    ("right_eye_lower_left", "Right Lower Eyelid (Left Side)"),
+    ("right_eye_lower_center", "Right Lower Eyelid (Center)"),
+    ("right_eye_lower_right", "Right Lower Eyelid (Right Side)"),
+    ("left_eye_upper_left", "Left Upper Eyelid (Outer)"),
+    ("left_eye_upper_center", "Left Upper Eyelid (Inner)"),
+    ("left_eye_aperture", "Left Eye Aperture"),
+    ("right_eye_aperture", "Right Eye Aperture"),
+    ("right_eye_upper_inner", "Right Upper Eyelid (Inner)"),
+    ("right_eye_upper_outer", "Right Upper Eyelid (Outer)"),
+    ("left_outer_brow", "Left Outer Eyebrow"),
+    ("left_inner_brow", "Left Inner Eyebrow"),
+    ("right_outer_brow", "Right Outer Eyebrow"),
+    ("right_inner_brow", "Right Inner Eyebrow"),
+    ("left_cheek_nasal", "Left Cheek & Nasal Wing"),
+    ("right_cheek_nasal", "Right Cheek & Nasal Wing"),
+    ("left_mouth_corner", "Left Mouth Corner"),
+    ("right_mouth_corner", "Right Mouth Corner"),
+    ("upper_lip_left", "Upper Lip (Left)"),
+    ("upper_lip_right", "Upper Lip (Right)"),
+    ("lip_margin_left", "Lip Margin (Left)"),
+    ("lip_margin_right", "Lip Margin (Right)"),
+    ("lower_lip_left", "Lower Lip (Left)"),
+    ("lower_lip_right", "Lower Lip (Right)"),
+    ("chin_left", "Chin Boss (Left)"),
+    ("chin_right", "Chin Boss (Right)"),
+    ("chin_center", "Chin Center"),
 ]
 
 N_ROI: int = len(ROI_ORDER)
@@ -47,7 +40,6 @@ ROI_LABELS: Dict[str, str] = {name: label for name, label in ROI_ORDER}
 ROI_INDEX: Dict[str, int] = {name: idx for idx, (name, _) in enumerate(ROI_ORDER, start=1)}
 INDEX_TO_ROI: Dict[int, str] = {idx: name for name, idx in ROI_INDEX.items()}
 
-# 12 evaluated core AUs (Section V-B & Supplementary Appendix A.1 / B.3)
 CORE_12_AUS: Tuple[str, ...] = (
     "AU1",
     "AU2",
@@ -63,7 +55,6 @@ CORE_12_AUS: Tuple[str, ...] = (
     "AU17",
 )
 
-# Complete 19-AU inventory in MAUMG Table A.1
 ALL_19_AUS: Tuple[str, ...] = (
     "AU1",
     "AU2",
@@ -108,7 +99,6 @@ AU_ANATOMY: Dict[str, str] = {
     "AU43": "Eye Closure",
 }
 
-# Exact Primary (PRI) and Secondary (SEC) ROI indices from Supplementary Table A.1
 AU_PRIMARY_ROIS: Dict[str, Tuple[int, ...]] = {
     "AU1": (14, 16),
     "AU2": (13, 15),
@@ -153,7 +143,6 @@ AU_SECONDARY_ROIS: Dict[str, Tuple[int, ...]] = {
     "AU43": (),
 }
 
-# Canonical motion direction sectors Theta_a (degrees in [0, 360), 90=up, 270=down, 0=right, 180=left)
 AU_CANONICAL_DIRS: Dict[str, Tuple[float, ...]] = {
     "AU1": (90.0,),
     "AU2": (90.0,),
@@ -176,10 +165,8 @@ AU_CANONICAL_DIRS: Dict[str, Tuple[float, ...]] = {
     "AU43": (270.0,),
 }
 
-# Preferred phase Phi_a in {"rise", "fall"} (Appendix A.1)
 AU_PREFERRED_PHASE: Dict[str, str] = {au: "rise" for au in ALL_19_AUS}
 
-# Left/right ROI symmetry pairs (1-based ROI indices) for laterality analysis (AU12/AU14/AU6)
 SYMMETRIC_ROI_PAIRS: Dict[str, Tuple[int, int]] = {
     "AU1": (14, 16),
     "AU2": (13, 15),
@@ -194,7 +181,6 @@ SYMMETRIC_ROI_PAIRS: Dict[str, Tuple[int, int]] = {
     "AU24": (23, 24),
 }
 
-# Anatomical synergists and antagonists for prior DAG W^{(0)} and co-occurrence prior F^{pop}
 AU_SYNERGISTS: Tuple[Tuple[str, str], ...] = (
     ("AU1", "AU2"),
     ("AU2", "AU5"),
@@ -230,7 +216,6 @@ AU_ANTAGONISTS: Tuple[Tuple[str, str], ...] = (
 
 
 def canonical_au_code(raw: object) -> Optional[str]:
-    """Normalize arbitrary AU string/integer (e.g. 12, 'au12r', 'AU12L') to base 'AU12'."""
     if raw is None:
         return None
     text = str(raw).strip().upper()
@@ -241,7 +226,6 @@ def canonical_au_code(raw: object) -> Optional[str]:
 
 
 def parse_laterality(raw: object) -> Tuple[Optional[str], Optional[str]]:
-    """Return (base_au, laterality) where laterality is 'L', 'R', or None."""
     if raw is None:
         return None, None
     text = str(raw).strip().upper()
@@ -293,7 +277,6 @@ def direction_fit(
     fit_deg: float = 35.0,
     partial_deg: float = 70.0,
 ) -> str:
-    """Classify circular deviation delta_{p,r,a} at {35 deg, 70 deg} (Appendix A.2)."""
     delta = min_sector_deviation(angle_deg, au)
     if delta <= fit_deg:
         return "FIT"
@@ -308,7 +291,6 @@ def direction_fit_credibility(
     fit_deg: float = 35.0,
     partial_deg: float = 70.0,
 ) -> float:
-    """Monotone direction-fit credibility kappa^f_{p,r,a} in [0, 1] (Eq. 1 & Appendix A.2)."""
     delta = min_sector_deviation(angle_deg, au)
     if delta <= fit_deg:
         return round(1.0 - 0.25 * (delta / max(fit_deg, 1e-6)), 4)
@@ -320,7 +302,6 @@ def direction_fit_credibility(
 
 
 def compass_sector_label(angle_deg: float) -> str:
-    """Eight 45-degree compass sectors Dir(theta) (Appendix A.2)."""
     angle = float(angle_deg) % 360.0
     edges = (
         (22.5, "right"),
@@ -339,7 +320,6 @@ def compass_sector_label(angle_deg: float) -> str:
 
 
 def compass_sector_index(angle_deg: float) -> int:
-    """Quantize direction angle to sector index 0..7."""
     labels = (
         "right",
         "up-right",

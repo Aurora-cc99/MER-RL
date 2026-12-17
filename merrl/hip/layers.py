@@ -1,19 +1,3 @@
-"""Five-Layer HIP Reasoning Engine, Sample-Adapted DAG, NOTEARS Acyclicity, and CF&MHV.
-
-Implements Section III-C (Eqs. 2-8) and Supplementary Appendices A.3 & C.1-C.6:
-  - L1 (Perception / P): Structured ROI motion observations + negative evidence retention
-  - L2 (AU Mapping / M): Direction, magnitude, and coherence gating; w_a (Eq. 2);
-    bilateral symmetry check; salience-weighted emotion support Sup(e) (Eq. 3)
-  - L3 (Causal Routing / C): Anchor-gated coarse routing & fine routing (Eq. A.8);
-    sample-adapted DAG W_{u,v} (Eq. 5); NOTEARS trace penalty h(W) (Eq. A.7);
-    highest-scoring causal path P -> A_P
-  - L4 (CF&MHV): Path authenticity S_auth (Eq. A.9); multi-hypothesis sufficiency,
-    mutual exclusion, and path-deletion necessity (Eq. A.10); counterfactual drops Delta_a
-    (Eq. 6); chain credibility S_CoT and acceptance gate z_acc (Eq. 7)
-  - L5 (Metacognitive / MC): Prototype Jaccard S_proto (with laterality credit),
-    confidence calibration S_conf (Eq. 8), and anatomical description.
-"""
-
 from __future__ import annotations
 
 import math
@@ -40,15 +24,9 @@ from ..schemas import ADJUDICATED_EMOTIONS, PhaseROIMotionRecord, QTAResponse
 
 
 def notears_acyclicity(w_adj: torch.Tensor) -> torch.Tensor:
-    """Compute NOTEARS acyclicity trace h(W) = tr(exp(W o W)) - |V| (Eq. A.7).
-
-    Zeroes diagonal self-loops and clamps squared entries for numerical stability;
-    h(W) == 0 iff the directed graph is a DAG.
-    """
     n_nodes = w_adj.shape[-1]
     eye = torch.eye(n_nodes, device=w_adj.device, dtype=w_adj.dtype)
     off_diag = w_adj * (1.0 - eye)
-    # Mask out forbidden -inf sentinel edges (e.g. emotion -> AU edges <= -1e3)
     valid_edges = torch.where(off_diag < -100.0, torch.zeros_like(off_diag), off_diag)
     squared = (valid_edges * valid_edges).clamp(max=12.0)
     mat_exp = torch.linalg.matrix_exp(squared.float())
@@ -57,7 +35,6 @@ def notears_acyclicity(w_adj: torch.Tensor) -> torch.Tensor:
 
 
 class SampleAdaptedDAG(nn.Module):
-    """Learnable projections U_Q, U_K adapting prior W^{(0)} to masked token states f_u (Eq. 5)."""
 
     def __init__(self, hidden_dim: int = 256, dag_proj_dim: int = 128) -> None:
         super().__init__()
@@ -71,7 +48,6 @@ class SampleAdaptedDAG(nn.Module):
         node_states: torch.Tensor,
         w_prior: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Compute W_{u,v} = I[u != v] (W^{(0)}_{u,v} + (f_u U_Q)(f_v U_K)^T / sqrt(d_g)) (Eq. 5)."""
         q = self.u_q(node_states)
         k = self.u_k(node_states)
         scale = math.sqrt(max(1, self.dag_proj_dim))
@@ -80,7 +56,6 @@ class SampleAdaptedDAG(nn.Module):
         n_nodes = node_states.shape[-2]
         eye = torch.eye(n_nodes, device=node_states.device, dtype=node_states.dtype)
         off_mask = 1.0 - eye
-        # Preserve -1e4 block on emotion -> AU row
         blocked = w_prior <= -100.0
         w = off_mask * (w_prior + bilinear)
         w = torch.where(blocked, w_prior, w)
@@ -90,7 +65,6 @@ class SampleAdaptedDAG(nn.Module):
 
 @dataclass
 class HIPChainArtifacts:
-    """Intermediate computational artifacts across L1-L5 for verification and loss/reward calculation."""
 
     qta: QTAResponse
     motion_supported_aus: Set[str]
@@ -119,7 +93,6 @@ class HIPChainArtifacts:
 
 
 class HIPReasoner:
-    """Executes the five-layer HIP reasoning hierarchy (L1 -> L2 -> L3 -> L4 -> L5)."""
 
     def __init__(self, config: MERRLConfig, maumg: MAUMGGuide) -> None:
         self.config = config
@@ -137,7 +110,6 @@ class HIPReasoner:
         au: str,
         lookup: Dict[Tuple[str, int], PhaseROIMotionRecord],
     ) -> Tuple[float, bool, str]:
-        """Return (symmetry_ratio in [0,1], is_asymmetric, dominant_side 'L'|'R'|'')."""
         code = canonical_au_code(au) or au
         if code not in SYMMETRIC_ROI_PAIRS:
             return 1.0, False, ""
@@ -162,7 +134,6 @@ class HIPReasoner:
         e_route: str,
         w_mat: np.ndarray,
     ) -> List[str]:
-        """Find P = argmax_{P' in P(e_route)} sum_{(u->v) in P'} sigma(W_{u,v}) (Eq. 5)."""
         if not active_aus:
             return []
         n_au = len(active_aus)
@@ -174,7 +145,6 @@ class HIPReasoner:
         best_score = -1.0
         best_path: List[int] = [0]
 
-        # Evaluate simple directed paths of length 1..min(3, n_au) ending at emo_idx
         for i in range(n_au):
             s1 = _sig(w_mat[i, emo_idx])
             if s1 > best_score:
@@ -207,7 +177,6 @@ class HIPReasoner:
         roi_lookup: Dict[Tuple[str, int], PhaseROIMotionRecord],
         eps: float = 1e-8,
     ) -> float:
-        """Compute S_auth in [0, 1] per Supplementary Eq. (A.9)."""
         if not path_aus or emotion == "other":
             return 0.0
         anchors = self.maumg.anchor_aus(emotion)
@@ -232,7 +201,6 @@ class HIPReasoner:
                 u, v = p_set[k], p_set[k + 1]
                 iu, iv = idx_map.get(u, 0), idx_map.get(v, 0)
                 sig_w = 1.0 / (1.0 + math.exp(-float(np.clip(w_mat[iu, iv], -20.0, 20.0))))
-                # Geometric-mean direction fit & dominant phase match
                 fit_u = max(
                     (
                         direction_fit_credibility(
@@ -278,12 +246,6 @@ class HIPReasoner:
         dir_fit_by_au: Dict[str, torch.Tensor],
         eps: float = 1e-8,
     ) -> torch.Tensor:
-        """Differentiable PyTorch S_auth(P, e_hat) for Algorithm 1 Phase 2 (Eq. A.9).
-
-        Smooth in both the sample-adapted DAG weights W (hence U_Q, U_K, projectors,
-        and Expert-Graph) and predicted direction-fit credibilities kappa^f (hence
-        Expert-Description).
-        """
         device = w_adapted.device
         if not path_aus or emotion == "other":
             return torch.zeros((), device=device, dtype=torch.float32)
@@ -293,7 +255,6 @@ class HIPReasoner:
         idx_map = {canonical_au_code(a) or a: i for i, a in enumerate(active_aus)}
         emo_idx = w_adapted.shape[-1] - 1
 
-        # S_{A->E}: anchor-weighted AU->emotion support modulated smoothly by sigma(W_{a, e}) and kappa^f
         ae_terms: List[torch.Tensor] = []
         for a in p_set:
             ia = idx_map.get(a, 0)
@@ -304,7 +265,6 @@ class HIPReasoner:
             ae_terms.append(tier_w * xi_ea * 0.5 * (edge_ae + kf_a.float()))
         s_a_to_e = torch.stack(ae_terms).mean()
 
-        # S_{E->A}: anchor coverage weighted by prior strength
         denom_ea = sum(self.maumg.prior_strength(emotion, a) for a in anchors) + eps
         if anchors:
             ea_terms: List[torch.Tensor] = []
@@ -321,7 +281,6 @@ class HIPReasoner:
         else:
             s_e_to_a = torch.zeros((), device=device)
 
-        # S_{A->A}(P): consecutive path edge compatibility (S_{A->A}(P) = 1 for n_P = 1 per Eq. A.9)
         if len(p_set) <= 1:
             s_a_to_a = torch.ones((), device=device, dtype=torch.float32)
         else:
@@ -355,7 +314,6 @@ class HIPReasoner:
         gt_aus: Optional[Sequence[str]] = None,
         eps: float = 1e-8,
     ) -> QTAResponse:
-        """Run complete five-layer HIP reasoning and return QTAResponse."""
         return self.run_full(
             roi_records=roi_records,
             counterfactual_drops=counterfactual_drops,
@@ -374,14 +332,11 @@ class HIPReasoner:
         gt_aus: Optional[Sequence[str]] = None,
         eps: float = 1e-8,
     ) -> HIPChainArtifacts:
-        """Execute L1 -> L2 -> L3 -> L4 -> L5 and return full HIPChainArtifacts."""
         lookup: Dict[Tuple[str, int], PhaseROIMotionRecord] = {
             (r.phase, r.roi): r for r in roi_records
         }
         _, motion_supported = self.analyzer.au_motion_credibilities(roi_records)
 
-        # When building ground-truth supervised ME-ECIS targets on training splits, ensure annotated
-        # AUs with observable or canonical evidence are represented consistently.
         gt_au_bases: Set[str] = set()
         if gt_aus:
             for raw in gt_aus:
@@ -390,7 +345,6 @@ class HIPReasoner:
                     gt_au_bases.add(base)
                     motion_supported.add(base)
 
-        # ---------------- L1: Motion Perception (P) ----------------
         sorted_obs = sorted(
             roi_records,
             key=lambda r: (r.below_gate, -r.magnitude_px, r.roi),
@@ -402,7 +356,6 @@ class HIPReasoner:
             "motion_observations": pos_obs + neg_obs,
         }
 
-        # ---------------- L2: AU Mapping (M) ----------------
         tau_c_gate = float(self.config.maumg.tau_c_gate)
         activated_aus: List[str] = []
         au_weights: Dict[str, float] = {}
@@ -410,7 +363,6 @@ class HIPReasoner:
         suppressed_aus: List[Dict[str, Any]] = []
         asymmetry_flags: Dict[str, Tuple[bool, str]] = {}
 
-        # Pre-compute which ROIs already have an exact FIT (<= 35 deg) for a primary AU
         roi_has_primary_fit: Dict[Tuple[str, int], Set[str]] = {}
         for au in ALL_19_AUS:
             for pr in self.maumg.phase_roi_links(au, include_secondary=False):
@@ -450,8 +402,6 @@ class HIPReasoner:
                     self.config.evidence.dir_fit_deg,
                     self.config.evidence.dir_partial_deg,
                 )
-                # Do not spuriously co-activate a PARTIAL AU from an ROI whose motion vector is
-                # already explained by a direct primary FIT of a distinct AU (e.g. AU14 vs AU12 on ROI 19/20)
                 other_fits = roi_has_primary_fit.get(pr, set()) - {au}
                 if fit_res == "PARTIAL" and other_fits:
                     continue
@@ -494,8 +444,6 @@ class HIPReasoner:
                 )
                 suppressed_aus.append({"au": int(au[2:]), "reason": reason})
 
-        # Compute salience-weighted emotion support Sup(e) (Eq. 3) with anchor-capacity normalization
-        # so weak lower-face contextual AUs strictly increase support over shared-anchor competitors.
         support_scores: Dict[str, float] = {}
         for emo in ADJUDICATED_EMOTIONS:
             if not activated_aus:
@@ -506,7 +454,6 @@ class HIPReasoner:
             for au in activated_aus:
                 s_ae = self.maumg.salience_weight(au, emo)
                 w_a = au_weights[au]
-                # Penalize happiness when AU12 is unilateral without AU6; penalize contempt when bilateral with AU6
                 if emo == "happiness" and au == "AU12" and asymmetry_flags.get("AU12", (False, ""))[0]:
                     if "AU6" not in activated_aus:
                         w_a *= 0.35
@@ -521,7 +468,6 @@ class HIPReasoner:
             )
             support_scores[emo] = round(num / (den + eps), 4)
 
-        # Also compute exact literal Eq. (3) raw ratio for diagnostic transparency
         eq3_raw_scores: Dict[str, float] = {}
         for emo in ADJUDICATED_EMOTIONS:
             if not activated_aus:
@@ -560,7 +506,6 @@ class HIPReasoner:
             "support_preview": support_preview,
         }
 
-        # ---------------- L3: Causal Routing (C) ----------------
         act_set = set(activated_aus)
         au12_asym = asymmetry_flags.get("AU12", (False, ""))[0]
         if (("AU6" in act_set) or ("AU12" in act_set)) and not au12_asym:
@@ -618,7 +563,6 @@ class HIPReasoner:
             "causal_chain": chain_str,
         }
 
-        # ---------------- L4: Counterfactual & Multi-Hypothesis Verification ----------------
         top3 = (e_1, e_2, e_3)
         s_suf: Dict[str, float] = {}
         for cand in top3:
@@ -631,7 +575,6 @@ class HIPReasoner:
 
         xi_12 = act_set & (self.maumg.anchor_aus(e_1) | self.maumg.contextual_aus(e_1)) & self.maumg.noise_aus(e_2)
         xi_13 = act_set & (self.maumg.anchor_aus(e_1) | self.maumg.contextual_aus(e_1)) & self.maumg.noise_aus(e_3)
-        # Symmetry / non-Duchenne mutual exclusion between happiness and contempt (Table C.2)
         if {e_1, e_2} == {"happiness", "contempt"} and ("AU12" in act_set):
             if (e_1 == "happiness" and not au12_asym and "AU6" in act_set) or (
                 e_1 == "contempt" and au12_asym
@@ -643,7 +586,6 @@ class HIPReasoner:
             ):
                 xi_13 = set(xi_13) | {"AU12"}
 
-        # Path-level deletion necessity Nec_i (Eq. A.10)
         nec_records: List[Dict[str, Any]] = []
         necessary_path_aus: List[str] = []
         idx_map = {a: i for i, a in enumerate(activated_aus)}
@@ -651,7 +593,6 @@ class HIPReasoner:
             p_idx = idx_map[p_au]
             strongest_edge = float(np.max(np.abs(np.where(w_mat[p_idx] <= -100, 0.0, w_mat[p_idx]))))
             reduced_aus = [a for a in activated_aus if a != p_au]
-            # Re-score top3 without p_au
             best_alt = e_1
             best_alt_score = -1.0
             for cand in top3:
@@ -694,7 +635,6 @@ class HIPReasoner:
             revised_emo = None
             l4_conf = "HIGH" if (f_exc * f_nec == 1) else "MEDIUM"
             if not necessary_path_aus and path_aus:
-                # Retain diagnostic anchor/contextual differentiator on the causal path
                 exclusive = [a for a in path_aus if a in (xi_12 | xi_13)]
                 necessary_path_aus = exclusive if exclusive else list(path_aus)
 
@@ -702,7 +642,6 @@ class HIPReasoner:
             path_aus, adjudicated_emo, w_mat, activated_aus, h_w, lookup
         )
 
-        # Counterfactual drops Delta_a (from MLLM token-masked pass if supplied, else analytic prior proxy)
         delta_by_au: Dict[str, float] = {}
         for p_au in path_aus:
             if counterfactual_drops and p_au in counterfactual_drops:
@@ -776,7 +715,6 @@ class HIPReasoner:
             },
         }
 
-        # ---------------- L5: Metacognitive Calibration (MC) ----------------
         proto_set = self.maumg.prototype_aus(adjudicated_emo)
         present_set = act_set & proto_set
         absent_set = proto_set - act_set

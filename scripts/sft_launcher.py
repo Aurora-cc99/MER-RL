@@ -1,9 +1,3 @@
-"""Standalone Token-Masked Supervised Fine-Tuning (SFT) launcher for MER-RL.
-
-Supports both full MER-RL SFT (Evidence Engine + token-level causal/counterfactual masks,
-Table B.3) and +HIP instruction transfer tuning across general-purpose backbones (Table V).
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -51,7 +45,6 @@ def _try_load_keyframe_au_crops(
     n_keyframes: int,
     device: str,
 ) -> Optional[torch.Tensor]:
-    """Load real landmark-aligned FACS AU crops [1, K_f, 19, 3, H, W] when frames exist locally."""
     if cfg is None or not rec.keyframe_rels:
         return None
     try:
@@ -215,7 +208,7 @@ def _record_to_sft_batch(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="", help="Path to configs/mer_rl.yaml")
     parser.add_argument("--ecis-jsonl", required=True, help="Path to training ME-ECIS JSONL")
     parser.add_argument("--backbone", default="", help="Override backbone (e.g. Qwen3-VL-8B, Gemma-4-31B, Qwen2.5-VL-7B)")

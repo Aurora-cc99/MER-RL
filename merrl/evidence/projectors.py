@@ -1,14 +1,3 @@
-"""Multimodal prefix projectors and token index layout for causal & counterfactual masking.
-
-Maps static AU tokens Y^{static} in R^{N_AU x F} and dynamic ROI motion tokens
-Y^{dynamic} in R^{58 x F_d} into the MLLM hidden space R^d, and records exact token
-indices {iota(a)} and I_{dyn}(a) for every AU a in ALL_19_AUS so that:
-  - Token-level causal mask M_{causal} (Eq. 4) restricts visible prefix tokens X_l
-    to A_m in layer L2 (M) and to A_hat in layers L3..L6 (C, CF&MHV, MC, Answer).
-  - Counterfactual token mask M^{(a)}_{cfi} (Eq. 6 & Eq. A.11) masks
-    T(a) = {iota(a)} U I_{dyn}(a) U I_{CoT}(a) from layer L3 onward.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -22,7 +11,6 @@ from ..knowledge.au_anatomy import ALL_19_AUS, N_ROI, canonical_au_code, linked_
 
 @dataclass
 class EvidenceTokenLayout:
-    """Exact prefix token index map for one multimodal sequence X."""
 
     n_static: int = len(ALL_19_AUS)
     n_dynamic: int = 2 * N_ROI
@@ -47,7 +35,7 @@ class EvidenceTokenLayout:
         for au in ALL_19_AUS:
             rois = linked_rois_of(au, include_secondary=True)
             indices: List[int] = []
-            for phase_idx in (0, 1):  # 0="rise", 1="fall"
+            for phase_idx in (0, 1):
                 for roi in rois:
                     tok_pos = offset_dyn + phase_idx * N_ROI + (roi - 1)
                     indices.append(tok_pos)
@@ -61,7 +49,6 @@ class EvidenceTokenLayout:
         )
 
     def evidence_tokens_of_au(self, au: str) -> List[int]:
-        """Return {iota(a)} U I_{dyn}(a) for AU a."""
         code = canonical_au_code(au) or au
         out: List[int] = []
         if code in self.static_index_by_au:
@@ -75,12 +62,6 @@ class EvidenceTokenLayout:
         motion_supported_aus: Set[str],
         activated_aus: Set[str],
     ) -> List[int]:
-        """Return visible prefix indices X_l per Section III-C2 (Eq. 4).
-
-        - Layer 0 (prefix) & Layer 1 (P): all prefix tokens (instruction + all evidence)
-        - Layer 2 (M): instruction + AU evidence restricted to A_m
-        - Layers 3..6 (C, CF&MHV, MC, Answer): instruction + AU evidence restricted to A_hat
-        """
         inst_lo, inst_hi = self.instruction_range
         inst_indices = list(range(inst_lo, inst_hi))
 
@@ -99,7 +80,6 @@ class EvidenceTokenLayout:
 
 
 class DualChannelProjector(nn.Module):
-    """Two-layer MLP projectors mapping Y^{static} and Y^{dynamic} to MLLM hidden size d."""
 
     def __init__(
         self,
@@ -127,7 +107,6 @@ class DualChannelProjector(nn.Module):
         y_static: torch.Tensor,
         y_dynamic: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Project static [B, 19, F] and dynamic [B, 58, F_d] into prefix tokens [B, 77, d]."""
         p_static = self.static_proj(y_static)
         p_dynamic = self.dynamic_proj(y_dynamic)
         combined = torch.cat([p_static, p_dynamic], dim=1)

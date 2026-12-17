@@ -1,13 +1,3 @@
-"""Model registry for MER-RL: open-weight MLLM backbones and API-hosted models.
-
-Includes the default MER-RL backbone (`Qwen3-VL-8B`) and all open-weight backbones
-evaluated in Tables I, IV, and V (`Gemma-4-31B`, `Qwen2.5-VL-32B`, `InternVL3.5-14B`,
-`Qwen2.5-VL-7B`, `Gemma-7B`, `LLaVA-1.5-7B`), plus hosted API options.
-
-All `local_weights` fields default to empty strings ("") so no local paths are hardcoded;
-users configure `paths.weights_root` in configs/mer_rl.yaml or `MERRL_LOCAL_WEIGHTS_<KEY>`.
-"""
-
 from __future__ import annotations
 
 import os
@@ -21,7 +11,7 @@ TRANSPORT_GEMINI = "gemini"
 
 
 class UnknownModelError(KeyError):
-    """Raised when an unregistered model key is requested."""
+    pass
 
 
 @dataclass(frozen=True)
@@ -86,7 +76,7 @@ class ModelSpec:
     open_weights: bool = False
     vision: bool = True
     hf_repo: str = ""
-    local_weights: str = ""  # intentionally "" for public GitHub distribution
+    local_weights: str = ""
     default_subdir: str = ""
     approx_vram_gb: float = 0.0
     aliases: Tuple[str, ...] = ()
@@ -114,7 +104,6 @@ class ModelSpec:
 
 
 _MODEL_SPECS: Tuple[ModelSpec, ...] = (
-    # Default MER-RL Backbone
     ModelSpec(
         model_id="Qwen3-VL-8B",
         provider="local",
@@ -128,7 +117,6 @@ _MODEL_SPECS: Tuple[ModelSpec, ...] = (
         aliases=("qwen3-vl-8b", "qwen3-vl-8b-instruct", "qwen3-8b"),
         notes="Default MER-RL backbone (SFT LoRA r=64, RPGPO LoRA r=16).",
     ),
-    # Open-weight MLLMs evaluated in Tables I, IV, and V (+HIP transfer tuning)
     ModelSpec(
         model_id="Gemma-4-31B",
         provider="local",
@@ -207,7 +195,6 @@ _MODEL_SPECS: Tuple[ModelSpec, ...] = (
         aliases=("llava-1.5-7b", "llava1.5-7b"),
         notes="7B VLM baseline & +HIP transfer backbone (Tables IV-V).",
     ),
-    # Hosted API models
     ModelSpec("gpt-4o", "openai", "GPT-4o", aliases=("gpt4o",)),
     ModelSpec("gpt-4o-mini", "openai", "GPT-4o mini", aliases=("gpt4o-mini",)),
     ModelSpec("gemini-2.5-pro", "gemini", "Gemini 2.5 Pro"),

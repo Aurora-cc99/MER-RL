@@ -1,10 +1,3 @@
-"""Dataset path resolvers for the five public benchmarks in MER-RL.
-
-All local filesystem paths default to empty strings ("") so no private local paths
-are exposed in version control. Configure paths in configs/mer_rl.yaml or via
-MERRL_PATHS__* environment variables before running on local data.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -43,7 +36,6 @@ DATASET_RESOLUTIONS: Dict[str, Tuple[int, int]] = {
     "4dme": (1280, 720),
 }
 
-# All relative path defaults are intentionally empty ("") for public release.
 DEFAULT_FRAME_REL: Dict[str, str] = {src: "" for src in DATASET_SOURCES}
 DEFAULT_LABEL_REL: Dict[str, str] = {src: "" for src in DATASET_SOURCES}
 
@@ -59,7 +51,7 @@ DATASET_FRAME_FORMAT: Dict[str, Tuple[str, int]] = {
 
 
 class DatasetPathError(FileNotFoundError):
-    """Raised when a required local dataset/flow/annotation path is left empty."""
+    pass
 
 
 def _validate_source(source: str) -> str:
@@ -74,7 +66,6 @@ def _validate_source(source: str) -> str:
 
 
 def resolve_dataset_frame_dir(source: str, paths_cfg: PathsConfig) -> Path:
-    """Resolve frame root directory for a dataset source; fails cleanly if empty."""
     key = _validate_source(source)
     root_raw = (paths_cfg.dataset_root or "").strip()
     rel_raw = (paths_cfg.dataset_frame_rel.get(key, "") or "").strip()
@@ -96,7 +87,6 @@ def resolve_dataset_frame_dir(source: str, paths_cfg: PathsConfig) -> Path:
 
 
 def resolve_dataset_flow_dir(source: str, paths_cfg: PathsConfig) -> Path:
-    """Resolve precomputed two-phase optical-flow directory; fails cleanly if empty."""
     key = _validate_source(source)
     flow_raw = (paths_cfg.flow_root or "").strip()
     rel_raw = (paths_cfg.dataset_frame_rel.get(key, "") or "").strip()
@@ -112,7 +102,6 @@ def resolve_dataset_flow_dir(source: str, paths_cfg: PathsConfig) -> Path:
 
 
 def resolve_dataset_label_file(source: str, paths_cfg: PathsConfig) -> Path:
-    """Resolve annotation spreadsheet/CSV/JSONL path; fails cleanly if empty."""
     key = _validate_source(source)
     rel_raw = (paths_cfg.dataset_label_rel.get(key, "") or "").strip()
     root_raw = (paths_cfg.dataset_root or "").strip()
@@ -132,7 +121,6 @@ def resolve_dataset_label_file(source: str, paths_cfg: PathsConfig) -> Path:
 
 
 def resolve_ecis_dir(paths_cfg: PathsConfig) -> Path:
-    """Resolve ME-ECIS JSONL storage directory; fails cleanly if empty."""
     raw = (paths_cfg.ecis_root or "").strip()
     if not raw:
         raise DatasetPathError(
@@ -143,7 +131,6 @@ def resolve_ecis_dir(paths_cfg: PathsConfig) -> Path:
 
 
 def sample_keyframe_indices(onset: int, apex: int, offset: int, n_keyframes: int = 8) -> List[int]:
-    """Sample K_f phase-anchored keyframes spanning [onset, apex] and [apex, offset]."""
     k_f = max(3, int(n_keyframes))
     lo = int(min(onset, apex, offset))
     hi = int(max(onset, apex, offset))

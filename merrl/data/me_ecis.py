@@ -1,14 +1,3 @@
-"""ME-ECIS: Micro-Expression Evidence-grounded Causal Instruction Set builder & loader.
-
-Constructs Question-Thought-Answer (Q-T-A) causal instruction records (Section I,
-Section III-A, and Supplementary Appendix A.1 & Section C) pairing two-phase ROI
-optical-flow records with fold-isolated MAUMG priors and verified five-layer HIP
-reasoning chains (<think> L1..L5 </think> <answer> ... </answer>).
-
-All stored paths inside ECISRecord are strictly relative/anonymized — no local
-machine paths are ever written into JSONL outputs.
-"""
-
 from __future__ import annotations
 
 import json
@@ -23,7 +12,6 @@ from ..schemas import MESample, PhaseROIMotionRecord, QTAResponse
 
 @dataclass
 class ECISRecord:
-    """Single Q-T-A record in the 4,253-sample ME-ECIS corpus."""
 
     record_id: str
     dataset: str
@@ -59,7 +47,6 @@ class ECISRecord:
 
 
 class MEECISBuilder:
-    """Builds fold-isolated ME-ECIS Q-T-A records from MESample + ROI motion measurements."""
 
     def __init__(self, config: MERRLConfig, maumg: MAUMGGuide) -> None:
         self.config = config

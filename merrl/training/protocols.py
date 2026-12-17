@@ -1,10 +1,3 @@
-"""Strict Fold-Isolated Protocol Orchestrator (LOSO, LODO, Unseen, DFME Cross-Domain).
-
-Enforces the strict fold isolation specification of Supplementary Section B.3:
-  - Held-out test subjects/datasets (and DFME-Test-A/B) NEVER enter MAUMG prior
-    estimation, ME-ECIS SFT target construction, RPGPO rollouts, or CGPR pair mining.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -22,7 +15,6 @@ LOGGER = logging.getLogger(__name__)
 
 @dataclass
 class FoldRunSummary:
-    """Per-fold predictions, references, and diagnostics for pooled MEGC evaluation."""
 
     fold_name: str
     n_train: int
@@ -39,7 +31,6 @@ class FoldRunSummary:
 
 
 class ProtocolRunner:
-    """Executes fold-isolated MAUMG estimation -> (SFT -> RPGPO -> CGPR) -> inference & pooled scoring."""
 
     def __init__(self, config: MERRLConfig) -> None:
         self.config = config
@@ -81,7 +72,6 @@ class ProtocolRunner:
         benchmark: str = "casme3",
         task_classes: str = "3class",
     ) -> FoldRunSummary:
-        """Run inference on held-out test_samples and collect predictions for pooled scoring."""
         from ..hip.layers import HIPReasoner
 
         self.assert_strict_fold_isolation(train_samples, test_samples, fold_name)
@@ -135,7 +125,6 @@ class ProtocolRunner:
         folds: Sequence[FoldRunSummary],
         output_path: Optional[Path] = None,
     ) -> Dict[str, Any]:
-        """Pool predictions across all LOSO/LODO folds and compute exact MEGC metrics."""
         from ..eval.metrics import evaluate_full_merrl_suite
 
         y_true_f: List[str] = []

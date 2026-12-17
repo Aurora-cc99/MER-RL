@@ -1,5 +1,3 @@
-"""HIP: Token-Masked Five-Layer Hierarchical Instruction Pool and Counterfactual Masking."""
-
 from __future__ import annotations
 
 from .causal_mask import (

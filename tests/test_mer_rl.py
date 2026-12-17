@@ -1,5 +1,3 @@
-"""Comprehensive mathematical, gradient-path, end-to-end launcher, and privacy audit suite for MER-RL."""
-
 from __future__ import annotations
 
 import json
@@ -76,7 +74,6 @@ from merrl.training.sft import MERRLSFTSystem, TokenMaskedSFTTrainer
 
 
 class _Strict2DVLMStub(nn.Module):
-    """Simulates a HuggingFace VLM outer wrapper that rejects 4D masks at top-level."""
 
     def __init__(self, hidden_size: int = 32, vocab_size: int = 512) -> None:
         super().__init__()
@@ -122,7 +119,6 @@ class _HookableSelfAttn(nn.Module):
 
 class TestMERRLSuite(unittest.TestCase):
     def test_01_all_local_paths_are_empty_across_repo(self) -> None:
-        """Verify EVERY local path config is '' and NO machine paths exist anywhere in the repo."""
         cfg = load_config()
         for field_name in (
             "dataset_root",
@@ -173,7 +169,6 @@ class TestMERRLSuite(unittest.TestCase):
         self.assertGreater(checked_files, 20)
 
     def test_02_maumg_priors_and_proposition_1(self) -> None:
-        """Verify Table A.1/A.2 partitions, fold-isolated fitting, and Proposition 1 ratio."""
         guide = MAUMGGuide()
         self.assertEqual(N_ROI, 29)
         self.assertEqual(len(CORE_12_AUS), 12)
@@ -193,7 +188,6 @@ class TestMERRLSuite(unittest.TestCase):
         self.assertTrue(np.all(w0[3, :3] <= -1000.0))
 
     def test_03_dual_channel_evidence_and_procrustes_head_compensation(self) -> None:
-        """Verify Expert-Graph (19-AU & 12-AU), Expert-Description, and Procrustes rigid compensation."""
         cfg = load_config()
         guide = MAUMGGuide(cfg.maumg)
 
@@ -205,7 +199,6 @@ class TestMERRLSuite(unittest.TestCase):
         self.assertEqual(out.au_logits_all.shape, (2, 19))
         self.assertTrue(torch.allclose(out.frame_weights.sum(dim=-1), torch.ones(2), atol=1e-5))
 
-        # Test both 12-core and full 19-AU supervision compatibility
         loss_12, _, _ = ExpertGraph.compute_auxiliary_losses(
             out, torch.randint(0, 2, (2, 12)).float(), torch.tensor([0, 2]), torch.tensor([0, 2])
         )
@@ -215,7 +208,6 @@ class TestMERRLSuite(unittest.TestCase):
         self.assertGreater(float(loss_12.item()), 0.0)
         self.assertGreater(float(loss_19.item()), 0.0)
 
-        # Verify Procrustes rigid head-motion subtraction removes pure translation + rotation
         lm_src = np.random.default_rng(7).uniform(10.0, 50.0, size=(68, 2))
         lm_dst = lm_src + np.array([2.5, -1.5])
         synthetic_flow = np.zeros((64, 64, 2), dtype=np.float32)
@@ -224,7 +216,6 @@ class TestMERRLSuite(unittest.TestCase):
         comp = compensate_rigid_head_flow(synthetic_flow, lm_src, lm_dst)
         self.assertLess(float(np.abs(comp).max()), 1e-4)
 
-        # Expert-Description flow records & differentiable direction fit
         rise = np.zeros((64, 64, 2), dtype=np.float32)
         rise[:, :, 1] = -0.45
         fall = np.zeros((64, 64, 2), dtype=np.float32)
@@ -246,7 +237,6 @@ class TestMERRLSuite(unittest.TestCase):
         self.assertEqual(comb.shape, (1, 77, 64))
 
     def test_04_hip_nine_categories_masks_notears_and_controls(self) -> None:
-        """Verify all 8 emotions + 'other' abstention, JSON schema, M_causal, M_cfi, and Table A.3 controls."""
         cfg = load_config()
         guide = MAUMGGuide(cfg.maumg)
         reasoner = HIPReasoner(cfg, guide)
@@ -300,7 +290,6 @@ class TestMERRLSuite(unittest.TestCase):
         m_causal = build_token_causal_mask(part, last_art.motion_supported_aus, last_art.activated_aus)
         self.assertLess(float(m_causal[0, 0, part.layer_spans[4][0], part.layer_spans[1][0]].item()), -100.0)
 
-        # Verify batched counterfactual pass & distinct anchor_conditional_replacement mode
         t_tot = part.total_length
         dummy_embeds = torch.randn(1, t_tot, 16)
         dummy_ids = torch.randint(1, 50, (1, t_tot))
@@ -318,20 +307,18 @@ class TestMERRLSuite(unittest.TestCase):
             _mock_fwd, dummy_ids, part, m_causal, ["AU4", "AU10"], guide, "disgust",
             intervention="anchor_conditional_replacement", inputs_embeds=dummy_embeds,
         )
-        self.assertIn(3, seen_batch_sizes)  # 1 base + 2 path AUs in ONE single batched forward pass!
+        self.assertIn(3, seen_batch_sizes)
         self.assertEqual(set(d_zero.keys()), {"AU4", "AU10"})
         self.assertEqual(set(d_repl.keys()), {"AU4", "AU10"})
 
     def test_05_algorithm1_five_way_gradients_and_vlm_4d_hook(self) -> None:
-        """Verify Algorithm 1 ENSURE clause (gradients reach all 5 modules) and VLM 4D mask hook."""
         cfg = load_config()
-        # Isolate ONLY L_causal to prove Algorithm 1's gradient path reaches every module!
         cfg.sft.enable_lm_loss = False
         cfg.sft.enable_au_loss = False
         cfg.sft.enable_emo_loss = False
         cfg.sft.enable_flow_loss = False
         cfg.sft.enable_causal_loss = True
-        cfg.hip.tau_auth = 0.99  # Ensure authenticity hinge [tau_auth - S_auth]_+ is active at init
+        cfg.hip.tau_auth = 0.99
 
         guide = MAUMGGuide(cfg.maumg)
         analyzer = ExpertDescriptionAnalyzer(cfg.evidence, guide)
@@ -358,10 +345,8 @@ class TestMERRLSuite(unittest.TestCase):
         loss_only_causal, _ = system.compute_sample_losses(item)
         loss_only_causal.backward()
 
-        # Verify VLM outer 2D wrapper fallback injected the 4D mask inside self_attn!
         self.assertEqual(vlm_stub.self_attn.last_received_mask_ndim, 4)
 
-        # Verify Algorithm 1 ENSURE: non-zero gradients in U_Q/U_K, projectors, ExpertGraph, ExpertDescription, and MLLM!
         for mod_name, module in (
             ("dag_adapter", system.dag_adapter),
             ("projector", system.projector),
@@ -379,7 +364,6 @@ class TestMERRLSuite(unittest.TestCase):
             )
 
     def test_06_live_rollout_engine_proposition_a1_and_end_to_end_loso_launcher(self) -> None:
-        """Verify MERRLPolicyRolloutEngine, Proposition A.1, and full end-to-end LOSO launcher."""
         import cv2
         import openpyxl
         from scripts.loso_launcher import main as loso_main
@@ -391,7 +375,6 @@ class TestMERRLSuite(unittest.TestCase):
             w = scheduled_reward_weights(s, cfg.reward)
             self.assertAlmostEqual(sum(w.values()), 1.0, places=6)
 
-        # Verify Proposition A.1 zero-sum and |A^{RP}| < 1
         rew_engine = VerifiableRewardEngine(cfg.reward, guide, gamma_leak=cfg.rpgpo.gamma_leak)
         art = HIPReasoner(cfg, guide).run_full(
             [PhaseROIMotionRecord("rise", 14, "Left Inner Eyebrow", 270.0, "down", 0.60, "Moderate", 0.88, "High", False, 0.8, 0.85),
@@ -418,15 +401,12 @@ class TestMERRLSuite(unittest.TestCase):
             self.assertAlmostEqual(float(adv[:, l_idx].sum()), 0.0, places=10)
             self.assertTrue(np.all(np.abs(adv[:, l_idx]) < 1.0))
 
-        # End-to-end LOSO launcher execution on a temporary synthetic benchmark with SAMM-style
-        # 13-row preamble Excel header + '/' Apex cell + real on-the-fly optical flow + SFT + RPGPO + CGPR!
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             ds_root = tmp / "raw_data"
             flow_root = tmp / "flows"
             out_dir = tmp / "loso_run"
 
-            # Create synthetic frames for 2 subjects (sub01, sub02)
             for subj, clip_name, shift_y in (("01", "EP01_01", -2), ("02", "EP02_01", 2)):
                 cdir = ds_root / f"sub{subj}" / clip_name
                 cdir.mkdir(parents=True, exist_ok=True)
@@ -437,7 +417,6 @@ class TestMERRLSuite(unittest.TestCase):
                 cv2.imwrite(str(cdir / "reg_img2.jpg"), apex_img)
                 cv2.imwrite(str(cdir / "reg_img3.jpg"), base_img)
 
-            # Create Excel file with 5 title/preamble rows above actual column headers and '/' Apex
             xlsx_path = ds_root / "labels.xlsx"
             wb = openpyxl.Workbook()
             ws = wb.active
@@ -485,7 +464,6 @@ class TestMERRLSuite(unittest.TestCase):
             self.assertEqual(pooled["n_folds"], 1)
             self.assertIn("mer", pooled)
 
-            # Verify trained checkpoint loading into MERRLPipeline + CLI `run --checkpoint`, `fit-maumg`, and `eval`
             fold01_dir = out_dir / "folds" / "01"
             clip_test_dir = ds_root / "sub01" / "EP01_01"
             run_out_json = tmp / "single_clip_out.json"
@@ -541,7 +519,6 @@ class TestMERRLSuite(unittest.TestCase):
             self.assertEqual(eval_report["mer"]["ACC"], 1.0)
             self.assertEqual(eval_report["au_detection_12core"]["per_au_UF1"]["AU4"], 1.0)
 
-        # CLI & extra diagnostic functions check
         self.assertEqual(parse_au_annotation("4+7+R12"), ["AU4", "AU7", "AU12R"])
         self.assertEqual(int(core_12_au_vector(["AU4", "AU12R"]).sum()), 2)
         self.assertEqual(int(all_19_au_vector(["AU4", "AU24"]).sum()), 2)
@@ -556,7 +533,6 @@ class TestMERRLSuite(unittest.TestCase):
         self.assertEqual(load_config().sft.backbone, "Qwen3-VL-8B")
 
     def test_07_qwen3_vl_8b_vlm_4d_mask_hook_and_bf16_safety(self) -> None:
-        """Verify Qwen3-VL-8B-style VLM wrapper receives exact bfloat16 4D M_causal in decoder self_attn only."""
 
         class _DummyAttn(torch.nn.Module):
             def __init__(self) -> None:
@@ -596,9 +572,7 @@ class TestMERRLSuite(unittest.TestCase):
             ):
                 if attention_mask.ndim != 2:
                     raise IndexError("Qwen3-VL M-RoPE expects 2D [B, T] attention_mask at outer forward")
-                # Vision branch (`visual.attn`) must NOT receive text 4D mask
                 _ = self.visual["attn"](inputs_embeds, attention_mask=None)
-                # SDPA all-ones 2D mask shortcut passes attention_mask=None into decoder self_attn
                 h = self.language_model["self_attn"](inputs_embeds, attention_mask=None)
                 logits = self.lm_head(h)
                 return type(

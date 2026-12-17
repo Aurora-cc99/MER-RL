@@ -1,16 +1,3 @@
-"""Cross-Group Preference Refinement (CGPR).
-
-Implements Section IV-C (Eq. 21) and Supplementary Table B.3:
-  - Addresses homogeneous rollout groups on shared-anchor emotions ({disgust, anger, fear}
-    on {AU4, AU7} and {happiness, contempt} on {AU12}) where within-group preference
-    residuals become small.
-  - Pairs a verified response y^+ (passing acceptance gate z_{acc} = 1 of Eq. 7 and matching
-    e_{gt}) with a rejected response y^- mined across sampling groups, optimizing:
-      L_{pref}(theta) = -E[ (1 + gamma_m Delta_q) log sigma(beta_{pref} (rho_theta(y^+) - rho_theta(y^-))) ]
-    over 400 steps (16 pairs/batch, lr = 2e-6, beta_{pref} = 0.1, gamma_m = 0.15) against
-    the frozen RPGPO policy.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -37,7 +24,6 @@ def _in_shared_anchor_cluster(emotion: str) -> bool:
 
 @dataclass
 class CGPRPair:
-    """Verified-rejected response pair (y^+, y^-) mined across rollout groups."""
 
     pair_id: str
     verified: RolloutTrajectory
@@ -51,7 +37,6 @@ def mine_cross_group_pairs(
     prioritize_shared_anchors: bool = True,
     max_pairs: int = 4096,
 ) -> List[CGPRPair]:
-    """Mine cross-group verified (y^+) and rejected (y^-) trajectory pairs (Section IV-C)."""
     verified_pool: List[Tuple[str, RolloutTrajectory]] = []
     rejected_pool: List[Tuple[str, RolloutTrajectory]] = []
 
@@ -73,7 +58,6 @@ def mine_cross_group_pairs(
         return pairs
 
     for v_idx, (v_group_id, y_pos) in enumerate(verified_pool):
-        # Prefer rejected trajectories from OTHER groups (cross-group pairing) targeting same/cluster emotion
         candidates = [
             (r_group_id, y_neg)
             for r_group_id, y_neg in rejected_pool
@@ -82,7 +66,6 @@ def mine_cross_group_pairs(
         if not candidates:
             candidates = list(rejected_pool)
 
-        # Rank rejected candidates: same gt_emotion or shared-anchor cluster first, larger coherence gap
         def _rank_key(entry: Tuple[str, RolloutTrajectory]) -> Tuple[int, int, float]:
             _, neg = entry
             same_emo = int(neg.gt_emotion == y_pos.gt_emotion and bool(y_pos.gt_emotion))
@@ -124,11 +107,6 @@ def compute_cgpr_loss(
     delta_qs: Sequence[float],
     cfg: Optional[CGPRConfig] = None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
-    """Compute exact CGPR preference loss Eq. (21):
-
-    L_{pref}(theta) = -E[ (1 + gamma_m * Delta_q) * log sigma(beta_{pref} * (rho_theta(y^+) - rho_theta(y^-))) ]
-    where rho_theta(y) = (1 / |y|) sum_t log(pi_theta(y_t) / pi_{RPGPO}(y_t)).
-    """
     ccfg = cfg or CGPRConfig()
     if not pos_cur_logprobs:
         raise ValueError("Empty pair batch passed to compute_cgpr_loss.")
@@ -163,7 +141,6 @@ def compute_cgpr_loss(
 
 
 class CGPRTrainer:
-    """Optimizes Eq. (21) over mined cross-group pairs for 400 steps (Table B.3)."""
 
     def __init__(
         self,

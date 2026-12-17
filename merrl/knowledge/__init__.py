@@ -1,5 +1,3 @@
-"""FACS 29-ROI anatomical priors and Multi-dimensional AU Motion Guide (MAUMG)."""
-
 from __future__ import annotations
 
 from .au_anatomy import (

@@ -1,9 +1,3 @@
-"""Structured contracts, sample records, and Q-T-A JSON Schema verification for MER-RL.
-
-Implements Section III-A, Section IV-A (Eq. 13 format reward checks b_{i,1}..b_{i,5}),
-and Supplementary Appendix C.1-C.6 (<think> L1-L5 JSON sub-blocks + <answer> JSON block).
-"""
-
 from __future__ import annotations
 
 import json
@@ -37,7 +31,6 @@ HIP_LAYER_KEYS: Tuple[Tuple[str, str], ...] = (
     ("meta_cognition", "L5"),
 )
 
-# Executable JSON Schema from Supplementary Appendix C.6 verifying R_format (Eq. 13).
 QTA_JSON_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -136,17 +129,16 @@ QTA_JSON_SCHEMA: Dict[str, Any] = {
 
 @dataclass
 class PhaseROIMotionRecord:
-    """Structured ROI motion record o_{p,r} = (o^T_{p,r}, o^E_{p,r}, o^C_{p,r}) (Eq. A.5)."""
 
-    phase: str  # "rise" (onset-to-apex) or "fall" (apex-to-offset)
-    roi: int  # 1..29
+    phase: str
+    roi: int
     region_name: str
     direction_deg: float
     direction_label: str
     magnitude_px: float
-    magnitude_class: str  # "Micro" | "Moderate" | "Macro"
+    magnitude_class: str
     coherence: float
-    coherence_label: str  # "Low" | "Medium" | "High"
+    coherence_label: str
     below_gate: bool
     kappa_m: float = 0.0
     kappa_c: float = 0.0
@@ -171,7 +163,6 @@ class PhaseROIMotionRecord:
 
 @dataclass
 class MESample:
-    """Single micro-expression clip sample across the five public benchmarks."""
 
     sample_id: str
     dataset: str
@@ -206,7 +197,6 @@ class MESample:
 
 @dataclass
 class QTAResponse:
-    """Parsed five-layer HIP <think> + <answer> structured response."""
 
     think: Dict[str, Any] = field(default_factory=dict)
     answer: Dict[str, Any] = field(default_factory=dict)
@@ -261,7 +251,6 @@ class QTAResponse:
 
     @property
     def path_aus(self) -> List[str]:
-        """Extract causal path AUs A_P from L3 causal_chain or L4 counterfactual_analysis."""
         out: List[str] = []
         cf = self.think.get("counterfactual", {})
         if isinstance(cf, dict):
@@ -332,7 +321,6 @@ _ANSWER_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.DOTALL | re.IGNORECA
 
 
 def parse_qta_response(raw_text: str) -> QTAResponse:
-    """Parse a raw MLLM completion into QTAResponse (<think> L1-L5 + <answer>)."""
     text = raw_text or ""
     think_matches = list(_THINK_RE.finditer(text))
     answer_matches = list(_ANSWER_RE.finditer(text))
@@ -358,7 +346,6 @@ def parse_qta_response(raw_text: str) -> QTAResponse:
         except Exception:
             think_ok = False
     elif len(think_matches) > 1:
-        # Support multi-block <think>{"perception":...}</think> serialization as well
         merged_ok = True
         for m in think_matches:
             try:
@@ -394,29 +381,17 @@ def verify_qta_format(
     min_chars: int = 120,
     max_chars: int = 8192,
 ) -> Tuple[float, Dict[str, int]]:
-    """Evaluate the 5 binary format checks b_{i,1}..b_{i,5} of Eq. (13) & Appendix C.6.
-
-    Checks:
-      b_1: JSON validity of both <think> and <answer> payloads (plus schema conformance)
-      b_2: Layer completeness (L1..L5 sub-blocks present with matching layer tags + required answer keys)
-      b_3: Numerical range compliance (suppression_confidence, confidence_final in [0, 1])
-      b_4: Tag closure (<think>...</think> followed by <answer>...</answer>)
-      b_5: Length compliance (min_chars <= len(raw_text) <= max_chars, anti-stacking)
-    """
     parsed = parse_qta_response(raw_text)
     text = (raw_text or "").strip()
 
-    # b_4: Tag closure & ordering
     think_end = text.rfind("</think>")
     ans_start = text.find("<answer>")
     b_tag_closure = int(
         parsed.valid_tags and think_end != -1 and ans_start != -1 and think_end < ans_start
     )
 
-    # b_1: JSON validity
     b_json_valid = int(parsed.valid_json)
 
-    # b_2: Layer completeness (L1..L5 + 4 answer keys)
     layers_complete = True
     for key, expected_tag in HIP_LAYER_KEYS:
         sub = parsed.think.get(key)
@@ -437,7 +412,6 @@ def verify_qta_format(
         layers_complete = False
     b_layer_complete = int(parsed.valid_json and layers_complete)
 
-    # Optional jsonschema cross-check when installed
     if b_json_valid and b_layer_complete:
         try:
             import jsonschema
@@ -451,7 +425,6 @@ def verify_qta_format(
         except Exception:
             b_json_valid = 0
 
-    # b_3: Numerical range checks [0, 1]
     b_num_range = 0
     if parsed.valid_json:
         try:
@@ -462,7 +435,6 @@ def verify_qta_format(
                 for x in parsed.answer.get("causally_necessary_AUs", [])
             )
             range_ok = (0.0 <= sc <= 1.0) and (0.0 <= cf <= 1.0) and aus_ok
-            # Check L1 magnitude >= 0 and coherence in [0, 1] if present
             obs = parsed.think.get("perception", {}).get("motion_observations", [])
             if isinstance(obs, list):
                 for item in obs:
@@ -475,7 +447,6 @@ def verify_qta_format(
         except (KeyError, TypeError, ValueError):
             b_num_range = 0
 
-    # b_5: Length compliance
     b_length = int(min_chars <= len(text) <= max_chars)
 
     checks = {
@@ -490,11 +461,6 @@ def verify_qta_format(
 
 
 def locate_response_layer_char_spans(raw_text: str) -> Dict[int, Tuple[int, int]]:
-    """Locate character spans of layers l=1..5 (inside <think>) and l=6 (<answer>).
-
-    Used to map response token offsets to HIP layer indices ell(t) in {1..6}
-    for token-level causal masking (Eq. 4) and RPGPO stage returns (Eqs. 17-19).
-    """
     text = raw_text or ""
     spans: Dict[int, Tuple[int, int]] = {}
     layer_markers = [

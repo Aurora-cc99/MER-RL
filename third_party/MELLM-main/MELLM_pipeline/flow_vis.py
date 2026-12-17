@@ -1,4 +1,3 @@
-"""Optical-flow visualisation utilities."""
 import numpy as np
 import cv2
 

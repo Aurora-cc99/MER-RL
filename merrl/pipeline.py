@@ -1,5 +1,3 @@
-"""End-to-end MER-RL inference pipeline (Evidence Engine -> MAUMG -> Token-Masked HIP -> Q-T-A)."""
-
 from __future__ import annotations
 
 import logging
@@ -36,15 +34,6 @@ LOGGER = logging.getLogger(__name__)
 
 
 class MERRLPipeline:
-    """Unified inference pipeline for micro-expression clips.
-
-    Supports three inference backends:
-      1. Trained MER-RL checkpoint (`trained_system`: Stage-1 SFT + Stage-2 RPGPO + Stage-3 CGPR)
-         executing dual-channel evidence projection, token-masked autoregressive decoding
-         (`M_{causal}`), and token-masked counterfactual verification (`M^{(a)}_{cfi}`).
-      2. General open-weight / hosted API MLLM (`llm_client`) with HIP verification fallback.
-      3. Standalone deterministic MAUMG + five-layer HIP verifier (no GPU weights required).
-    """
 
     def __init__(
         self,
@@ -71,7 +60,6 @@ class MERRLPipeline:
         weights_dir: str = "",
         dry_run: bool = False,
     ) -> "MERRLPipeline":
-        """Load an SFT, RPGPO, or CGPR checkpoint directory for end-to-end token-masked inference."""
         cfg = config or load_config()
         ckpt = Path(checkpoint_dir)
         sft_dir = Path(sft_checkpoint_dir) if sft_checkpoint_dir else ckpt
@@ -114,7 +102,6 @@ class MERRLPipeline:
         )
         model = loaded.model
 
-        # Apply Stage-1 SFT LoRA (merged) followed by Stage-3 CGPR or Stage-2 RPGPO LoRA if present
         from peft import PeftModel
 
         sft_adapter = next(
@@ -322,7 +309,6 @@ class MERRLPipeline:
         use_llm: bool = False,
         au_crops: Optional[torch.Tensor] = None,
     ) -> HIPChainArtifacts:
-        """Run five-layer HIP reasoning (via trained checkpoint, LLM client, or deterministic verifier)."""
         artifacts = self.reasoner.run_full(roi_records=roi_records)
         if self.trained_system is not None:
             return self._infer_with_trained_system(
@@ -359,7 +345,6 @@ class MERRLPipeline:
         dataset: str = "",
         use_llm: bool = False,
     ) -> Dict[str, Any]:
-        """Run end-to-end inference on a directory of frame images."""
         import cv2
 
         folder = Path(clip_dir)

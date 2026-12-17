@@ -1,5 +1,3 @@
-"""Unified hosted API & local open-weight LLM client for MER-RL."""
-
 from __future__ import annotations
 
 import json
@@ -30,7 +28,6 @@ class LLMGenerationResult:
 
 
 class LLMClient:
-    """Dispatches HIP Q-T-A generation requests to local HF/LoRA models or hosted APIs."""
 
     def __init__(self, config: MERRLConfig, loaded_backbone: Optional[LoadedBackbone] = None) -> None:
         self.config = config

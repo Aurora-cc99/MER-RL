@@ -1,7 +1,3 @@
-# MER-RL Unified Runtime, Evidence Engine, HIP, SFT, RPGPO & CGPR Configuration
-# NOTE: All local filesystem paths are intentionally left empty ("") for public release.
-# Populate them locally or override via MERRL_<SECTION>__<FIELD> environment variables.
-
 paths:
   dataset_root: ""
   flow_root: ""

@@ -1,19 +1,3 @@
-"""Token-Masked Supervised Fine-Tuning (SFT) & Autoregressive Masked Decoding for MER-RL.
-
-Implements Section III-D (Eqs. 9-11), Supplementary Appendix A.4 (Algorithm 1),
-and Supplementary Table B.3:
-  - Freezes the MLLM backbone and trains Expert-Graph, Expert-Description, multimodal
-    prefix projectors, DAG projections (U_Q, U_K), auxiliary heads, and rank-64 LoRA
-    adapters (q/k/v/o and gate/up/down) under the token-level causal mask M_{causal}.
-  - Supports universal 4D additive float mask injection across HuggingFace CausalLM and
-    Vision2Seq / ImageTextToText VLM backbones (Qwen, Gemma, LLaVA, InternVL).
-  - Implements Algorithm 1 Phase 1 (stop-gradient path & MHV selection on detached W)
-    and Phase 2 (exact differentiable S_auth smooth in W and kappa^f + single batched
-    counterfactual forward pass [1 + |A_P|, T, d]).
-  - Provides token-masked autoregressive decoding (`generate_with_token_causal_mask`)
-    enforcing Eq. (4) during both inference and RPGPO rollout sampling.
-"""
-
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -49,12 +33,6 @@ def _inject_4d_self_attention_mask(
     backbone: nn.Module,
     mask_4d: torch.Tensor,
 ) -> Iterator[None]:
-    """Inject additive 4D float attention mask [B, 1, T, T] into decoder self-attention layers.
-
-    Guarantees that VLM outer wrappers expecting 2D padding masks at the top level
-    still receive exact 4D token-level causal/counterfactual masks inside every
-    decoder self-attention module.
-    """
     handles: List[Any] = []
 
     def _pre_hook(_module: nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
@@ -98,28 +76,26 @@ def _inject_4d_self_attention_mask(
 
 @dataclass
 class SFTBatchInputs:
-    """Prepared multimodal mini-batch item for Token-Masked SFT."""
 
-    input_ids: torch.Tensor              # [1, T_inst + T_resp]
-    response_labels: torch.Tensor        # [1, T_prefix + T_resp], -100 on prefix tokens
+    input_ids: torch.Tensor
+    response_labels: torch.Tensor
     partition: SequenceTokenPartition
     motion_supported_aus: Set[str]
     activated_aus: Set[str]
     path_aus: List[str]
-    target_au: torch.Tensor              # [1, 12] or [1, 19]
-    target_coarse: torch.Tensor          # [1]
-    target_fine: torch.Tensor            # [1]
+    target_au: torch.Tensor
+    target_coarse: torch.Tensor
+    target_fine: torch.Tensor
     fine_emotion_name: str
-    flow_descriptors: torch.Tensor       # [1, 58, 8]
-    w_prior: torch.Tensor                # [|V|, |V|]
-    active_au_indices: List[int]         # indices into 19-AU static tokens
-    au_crops: Optional[torch.Tensor] = None         # [1, K_f, 19, 3, H, W]
-    region_features: Optional[torch.Tensor] = None  # [1, K_f, 19, F]
+    flow_descriptors: torch.Tensor
+    w_prior: torch.Tensor
+    active_au_indices: List[int]
+    au_crops: Optional[torch.Tensor] = None
+    region_features: Optional[torch.Tensor] = None
     s_auth_scalar: float = 0.75
 
 
 class MERRLSFTSystem(nn.Module):
-    """Unified trainable module bundling Evidence Engine, Projectors, DAG, and LoRA MLLM."""
 
     def __init__(
         self,
@@ -157,7 +133,6 @@ class MERRLSFTSystem(nn.Module):
             hidden_dim=self.llm_hidden_dim,
             dag_proj_dim=config.hip.dag_proj_dim,
         )
-        # Lightweight standalone causal transformer when running CPU unit tests / --dry-run
         self._tiny_vocab_head: Optional[nn.Module] = None
         self._tiny_embed: Optional[nn.Embedding] = None
         self._tiny_attn: Optional[nn.MultiheadAttention] = None
@@ -183,7 +158,6 @@ class MERRLSFTSystem(nn.Module):
         au_crops: Optional[torch.Tensor] = None,
         region_features: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, ExpertGraphOutput, torch.Tensor, Dict[str, torch.Tensor]]:
-        """Run Expert-Graph + Expert-Description + DualChannelProjector -> [B, 77, d]."""
         graph_out: ExpertGraphOutput = self.expert_graph(
             crops=au_crops,
             region_features=region_features,
@@ -198,11 +172,6 @@ class MERRLSFTSystem(nn.Module):
         attention_mask_4d: torch.Tensor,
         return_hidden_states: bool = False,
     ) -> Any:
-        """Run MLLM forward pass under additive 4D token-level mask [B, 1, T, T].
-
-        Returns `logits` [B, T, V] by default, or `(logits, last_hidden_state [B, T, d])`
-        when `return_hidden_states=True`.
-        """
         bsz = inputs_embeds.shape[0]
         if attention_mask_4d.shape[0] == 1 and bsz > 1:
             attention_mask_4d = attention_mask_4d.expand(bsz, -1, -1, -1)
@@ -224,7 +193,6 @@ class MERRLSFTSystem(nn.Module):
                     **extra_kw,
                 )
             except (ValueError, RuntimeError, TypeError, IndexError):
-                # Outer VLM wrapper requires 2D [B, T] padding mask; inject 4D mask into self-attn hooks
                 pad_2d = torch.ones(
                     inputs_embeds.shape[:2],
                     dtype=torch.long,
@@ -275,7 +243,6 @@ class MERRLSFTSystem(nn.Module):
         logits: torch.Tensor,
         labels: torch.Tensor,
     ) -> torch.Tensor:
-        """Compute L_{LM} = -(1/|B|) sum_{n} (1/L_n) sum_{t=1}^{L_n} log pi_theta(y_{n,t}) (Eq. 9)."""
         shift_logits = logits[:, :-1, :].float()
         shift_labels = labels[:, 1:]
         valid_mask = (shift_labels != -100).float()
@@ -297,7 +264,6 @@ class MERRLSFTSystem(nn.Module):
         motion_supported_aus: Set[str],
         activated_aus: Set[str],
     ) -> torch.Tensor:
-        """Evaluate token-by-token log pi_theta(y_t | y_{<t}, X; M_{causal}) [L_resp] (Eqs. 18 & 20)."""
         device = evidence_tokens.device
         text_ids = torch.cat([prompt_ids, completion_ids], dim=1)
         text_embeds = self.embed_text_tokens(text_ids)
@@ -320,7 +286,6 @@ class MERRLSFTSystem(nn.Module):
         logits = self.forward_mllm_with_mask(full_embeds, m_causal)
         prefix_len = evidence_tokens.shape[1] + prompt_ids.shape[1]
         resp_len = completion_ids.shape[1]
-        # Token at full_embeds[:, prefix_len + k] is predicted by logits[:, prefix_len + k - 1]
         pred_logits = logits[0, prefix_len - 1 : prefix_len + resp_len - 1, :].float()
         log_probs = F.log_softmax(pred_logits, dim=-1)
         gathered = log_probs.gather(-1, completion_ids[0].unsqueeze(-1)).squeeze(-1)
@@ -338,11 +303,6 @@ class MERRLSFTSystem(nn.Module):
         temperature: float = 0.7,
         eos_token_id: Optional[int] = None,
     ) -> Tuple[str, torch.Tensor, List[int], torch.Tensor]:
-        """Autoregressively sample a response under online token-level causal mask M_{causal} (Eq. 4).
-
-        Returns:
-            (decoded_text, completion_ids [1, L], response_layer_spans [L], token_logprobs [L])
-        """
         device = evidence_tokens.device
         layout = EvidenceTokenLayout.build(n_instruction_tokens=int(prompt_ids.shape[1]))
         tracker = IncrementalHIPMaskTracker(
@@ -355,7 +315,6 @@ class MERRLSFTSystem(nn.Module):
         cur_embeds = torch.cat([evidence_tokens.to(prompt_embeds.dtype), prompt_embeds], dim=1)
         prefix_total = cur_embeds.shape[1]
 
-        # Initialize prefix-to-prefix causal mask [1, 1, P, P]
         cur_mask = torch.triu(
             torch.full((prefix_total, prefix_total), -1e4, device=device, dtype=torch.float32),
             diagonal=1,
@@ -386,13 +345,12 @@ class MERRLSFTSystem(nn.Module):
                 if tokenizer is not None and hasattr(tokenizer, "decode")
                 else f" tok{next_tok}"
             )
-            new_row = tracker.step_token(piece, device=device, dtype=torch.float32)  # [1, 1, 1, T+1]
+            new_row = tracker.step_token(piece, device=device, dtype=torch.float32)
 
             gen_ids.append(next_tok)
             gen_lps.append(tok_lp)
             gen_layers.append(tracker.token_layers[-1])
 
-            # Expand cur_mask from [1, 1, T, T] to [1, 1, T+1, T+1]
             t_prev = cur_mask.shape[-1]
             right_col = torch.full((1, 1, t_prev, 1), -1e4, device=device, dtype=torch.float32)
             top_padded = torch.cat([cur_mask, right_col], dim=-1)
@@ -420,18 +378,15 @@ class MERRLSFTSystem(nn.Module):
         self,
         item: SFTBatchInputs,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        """Evaluate L_{total} = L_{LM} + L_{AU} + L_{emo} + lambda_{struct}(L_{flow} + L_{causal})."""
         sft_cfg: SFTConfig = self.config.sft
         device = item.flow_descriptors.device
 
-        # 1. Dual-channel evidence encoding
         evidence_tokens, graph_out, p_static, flow_preds = self.encode_evidence_prefix(
             flow_descriptors=item.flow_descriptors,
             au_crops=item.au_crops,
             region_features=item.region_features,
         )
 
-        # 2. Concatenate [static_19, dynamic_58, instruction_embeds, response_embeds]
         text_embeds = self.embed_text_tokens(item.input_ids)
         full_embeds = torch.cat([evidence_tokens.to(text_embeds.dtype), text_embeds], dim=1)
 
@@ -440,7 +395,6 @@ class MERRLSFTSystem(nn.Module):
         )
         full_token_ids = torch.cat([prefix_pad_ids, item.input_ids], dim=1)
 
-        # 3. Token-level causal mask M_{causal} (Eq. 4)
         if self.config.hip.enforce_token_causal_mask:
             m_causal = build_token_causal_mask(
                 partition=item.partition,
@@ -459,7 +413,6 @@ class MERRLSFTSystem(nn.Module):
             full_embeds, m_causal, return_hidden_states=True
         )
 
-        # 4. Component losses with ablation switches (Fig. 5a-e)
         zero = torch.zeros((), device=device, dtype=torch.float32)
         loss_lm = (
             self.compute_length_normalized_lm_loss(logits, item.response_labels)
@@ -477,11 +430,8 @@ class MERRLSFTSystem(nn.Module):
             else zero
         )
 
-        # 5. Algorithm 1: Phase 1 stop-gradient selection + Phase 2 differentiable S_auth & batched CFI
         if sft_cfg.enable_causal_loss and item.active_au_indices:
             active_au_names = [ALL_19_AUS[i] for i in item.active_au_indices]
-            # Masked hidden states f_u for each AU node (fusing static token iota(u) and dynamic
-            # ROI tokens I_{dyn}(u) under M_{causal}) + emotion node f_{e_route} (Eq. 5)
             au_node_list: List[torch.Tensor] = []
             for a_idx, au_name in zip(item.active_au_indices, active_au_names):
                 h_static_u = masked_hidden[0, a_idx, :]
@@ -492,7 +442,7 @@ class MERRLSFTSystem(nn.Module):
                 else:
                     f_u = h_static_u
                 au_node_list.append(f_u)
-            au_node_states = torch.stack(au_node_list, dim=0)  # [|A_hat|, d]
+            au_node_states = torch.stack(au_node_list, dim=0)
 
             emo_cols = [
                 c for c in item.partition.emotion_answer_tokens if c < masked_hidden.shape[1]
@@ -504,7 +454,6 @@ class MERRLSFTSystem(nn.Module):
             node_states = torch.cat([au_node_states, emo_node_state], dim=0)
             w_adapted, h_w = self.dag_adapter(node_states, item.w_prior)
 
-            # Algorithm 1 Phase 1: discrete path selection under stop-gradient
             with torch.no_grad():
                 w_np = w_adapted.detach().cpu().float().numpy()
                 selected_path = self._hip_reasoner._select_best_causal_path(
@@ -512,7 +461,6 @@ class MERRLSFTSystem(nn.Module):
                 )
                 effective_path = selected_path if selected_path else list(item.path_aus)
 
-            # Algorithm 1 Phase 2: smooth S_auth in W and kappa^f (Eq. A.9)
             dir_fit_tensors = {
                 au: self.expert_desc.differentiable_au_direction_fit(flow_preds, au)
                 for au in active_au_names
@@ -568,7 +516,6 @@ class MERRLSFTSystem(nn.Module):
         return total, metrics
 
     def load_evidence_heads(self, checkpoint_dir: Path | str) -> None:
-        """Restore trained Expert-Graph, Expert-Description, Projectors, and DAG heads."""
         pt_file = Path(checkpoint_dir) / "evidence_and_hip_heads.pt"
         if not pt_file.is_file():
             raise FileNotFoundError(f"Evidence heads checkpoint not found: {pt_file}")
@@ -587,7 +534,6 @@ class MERRLSFTSystem(nn.Module):
 
 
 class TokenMaskedSFTTrainer:
-    """Trains MERRLSFTSystem with cosine LR schedule, warmup, and lowest-val-loss checkpointing."""
 
     def __init__(self, system: MERRLSFTSystem, config: MERRLConfig) -> None:
         self.system = system

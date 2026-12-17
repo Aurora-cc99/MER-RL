@@ -1,5 +1,3 @@
-"""Evaluation metrics for MER, 12-AU detection, ME-VQA text generation, and causal diagnostics."""
-
 from __future__ import annotations
 
 from .metrics import (

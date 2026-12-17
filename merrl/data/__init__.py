@@ -1,5 +1,3 @@
-"""Dataset path resolution, five-benchmark loaders, and ME-ECIS corpus builder."""
-
 from __future__ import annotations
 
 from .datasets import (

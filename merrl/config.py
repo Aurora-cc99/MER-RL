@@ -1,11 +1,3 @@
-"""Typed dataclass configurations and load_config() entry point for MER-RL.
-
-All local filesystem paths (datasets, optical flow, checkpoints, model weights,
-and binary assets) default to empty strings ("") for public GitHub distribution
-and can be populated in configs/mer_rl.yaml, a local .env file, or via
-MERRL_<SECTION>__<FIELD> environment variables.
-"""
-
 from __future__ import annotations
 
 import os
@@ -65,7 +57,6 @@ def _empty_dataset_map() -> Dict[str, str]:
 
 @dataclass
 class PathsConfig:
-    """All local paths default to empty strings for public release."""
 
     dataset_root: str = ""
     flow_root: str = ""
@@ -94,7 +85,6 @@ class FlowLossWeightsConfig:
 
 @dataclass
 class EvidenceConfig:
-    """Dual-Channel Evidence Engine settings (Section III-B & Appendix A.2)."""
 
     n_roi: int = 29
     n_au: int = 19
@@ -121,7 +111,6 @@ class EvidenceConfig:
 
 @dataclass
 class MAUMGConfig:
-    """Multi-dimensional AU Motion Guide settings (Appendix A.1)."""
 
     tau_anc: float = 0.30
     tau_ctx: float = 0.10
@@ -135,7 +124,6 @@ class MAUMGConfig:
 
 @dataclass
 class HIPConfig:
-    """Token-Masked Hierarchical Instruction Pool settings (Section III-C & Appendix A.3-A.4)."""
 
     dag_proj_dim: int = 128
     tau_h: float = 0.10
@@ -159,7 +147,6 @@ class HIPConfig:
 
 @dataclass
 class SFTConfig:
-    """Token-Masked Supervised Fine-Tuning settings (Section III-D & Table B.3)."""
 
     backbone: str = "Qwen3-VL-8B"
     lora_r: int = 64
@@ -217,7 +204,6 @@ class PhaseRewardWeights:
 
 @dataclass
 class RewardConfig:
-    """Four-Dimensional Verifiable Reward & 3-Phase Schedule (Section IV-A & Appendix B.2)."""
 
     lambda_f: float = 0.70
     lambda_c: float = 0.30
@@ -247,7 +233,6 @@ class RewardConfig:
 
 @dataclass
 class RPGPOConfig:
-    """Reward-Preference Group Policy Optimization settings (Section IV-B & Table B.3)."""
 
     lora_r: int = 16
     lora_alpha: int = 32
@@ -269,7 +254,6 @@ class RPGPOConfig:
 
 @dataclass
 class CGPRConfig:
-    """Cross-Group Preference Refinement settings (Section IV-C & Table B.3)."""
 
     enabled: bool = True
     learning_rate: float = 2e-6
@@ -283,7 +267,6 @@ class CGPRConfig:
 
 @dataclass
 class LLMConfig:
-    """Backbone runtime configuration."""
 
     backbone: str = "Qwen3-VL-8B"
     backend: str = "local"
@@ -300,7 +283,6 @@ class LLMConfig:
 
 @dataclass
 class EvaluationConfig:
-    """Evaluation protocol and metric configuration (Section V-B & Appendix B.5)."""
 
     protocol: str = "loso"
     core_12_aus: Tuple[str, ...] = (
@@ -323,7 +305,6 @@ class EvaluationConfig:
 
 @dataclass
 class MERRLConfig:
-    """Root configuration container for MER-RL."""
 
     paths: PathsConfig = field(default_factory=PathsConfig)
     evidence: EvidenceConfig = field(default_factory=EvidenceConfig)
@@ -388,7 +369,6 @@ def _merge_dataclass(instance: Any, payload: Dict[str, Any]) -> None:
 
 
 def _apply_env_overrides(cfg: MERRLConfig, prefix: str = "MERRL_") -> None:
-    """Override config fields via MERRL_<SECTION>__<FIELD> environment variables."""
     section_map = {f.name.upper(): f.name for f in fields(cfg)}
     for env_key, env_val in os.environ.items():
         if not env_key.startswith(prefix):
@@ -430,7 +410,6 @@ def _apply_env_overrides(cfg: MERRLConfig, prefix: str = "MERRL_") -> None:
 
 
 def load_config(config_path: Optional[Path | str] = None) -> MERRLConfig:
-    """Load MERRLConfig from YAML file and apply MERRL_* environment overrides."""
     cfg = MERRLConfig()
     target = Path(config_path) if config_path else DEFAULT_CONFIG_PATH
     if target.is_file():
@@ -444,7 +423,6 @@ def load_config(config_path: Optional[Path | str] = None) -> MERRLConfig:
 
 
 def resolve_optional_dir(raw_path: str) -> Optional[Path]:
-    """Return Path if raw_path is non-empty, else None (never injects local paths)."""
     cleaned = (raw_path or "").strip()
     if not cleaned:
         return None
