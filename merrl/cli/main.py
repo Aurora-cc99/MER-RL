@@ -9,7 +9,9 @@ from typing import Any, Dict, List, Optional
 
 from ..config import load_config
 from ..data.datasets import BENCHMARK_TAXONOMIES, load_benchmark
-from ..data.me_ecis import load_ecis_jsonl
+from ..data.me_ecis import fit_ecis_priors, fit_motion_priors, load_ecis_jsonl
+from ..data.motion import extract_or_load_sample_motion
+from ..evidence.expert_description import ExpertDescriptionAnalyzer
 from ..data.paths import DATASET_SOURCES, DatasetPathError
 from ..eval.metrics import evaluate_full_merrl_suite
 from ..knowledge.au_anatomy import CORE_12_AUS, INDEX_TO_ROI, ROI_LABELS
@@ -19,7 +21,6 @@ from ..llm.registry import list_models
 from ..pipeline import MERRLPipeline
 from ..schemas import (
     ADJUDICATED_EMOTIONS,
-    MESample,
     PhaseROIMotionRecord,
     parse_qta_response,
     verify_qta_format,
@@ -108,40 +109,24 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_fit_maumg(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    samples: List[MESample] = []
+    name = f"excl_{args.exclude_subject}" if args.exclude_subject else "fitted"
+
+    def include(record):
+        return record.split == "train" and not (
+            args.exclude_subject and record.subject == args.exclude_subject
+        )
+
     if args.ecis_jsonl:
-        recs = load_ecis_jsonl(args.ecis_jsonl)
-        for r in recs:
-            if args.exclude_subject and r.subject == args.exclude_subject:
-                continue
-            if r.split == "train":
-                samples.append(
-                    MESample(
-                        sample_id=r.record_id,
-                        dataset=r.dataset,
-                        subject=r.subject,
-                        clip=r.clip,
-                        onset=0,
-                        apex=0,
-                        offset=0,
-                        fine_label=r.fine_label,
-                        coarse_label=r.coarse_label,
-                        aus=list(r.gt_aus),
-                    )
-                )
+        recs = [r for r in load_ecis_jsonl(args.ecis_jsonl) if include(r)]
+        guide = fit_ecis_priors(recs, cfg, name)
     elif args.dataset:
         bundle = load_benchmark(args.dataset, cfg.paths, n_keyframes=cfg.evidence.n_keyframes)
-        samples = [
-            s
-            for s in bundle.samples
-            if not (args.exclude_subject and s.subject == args.exclude_subject)
-        ]
-
-    guide = MAUMGGuide.fit_from_fold(
-        samples,
-        config=cfg.maumg,
-        fold_name=(f"excl_{args.exclude_subject}" if args.exclude_subject else "fitted"),
-    )
+        samples = [s for s in bundle.samples if include(s)]
+        analyzer = ExpertDescriptionAnalyzer(cfg.evidence)
+        motion = (extract_or_load_sample_motion(s, cfg, analyzer) for s in samples)
+        guide = fit_motion_priors(samples, motion, cfg, name)
+    else:
+        raise ValueError("Choose --ecis-jsonl or --dataset to fit MAUMG")
     if args.output:
         guide.save(args.output)
     _dump(

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -15,21 +16,24 @@ from ..knowledge.au_anatomy import (
     AU_ANATOMY,
     AU_PREFERRED_PHASE,
     SYMMETRIC_ROI_PAIRS,
+    candidate_aus_for_roi,
     canonical_au_code,
     direction_fit,
     direction_fit_credibility,
 )
 from ..knowledge.maumg import COARSE_CANDIDATES, MAUMGGuide
-from ..schemas import ADJUDICATED_EMOTIONS, PhaseROIMotionRecord, QTAResponse
+from ..schemas import ADJUDICATED_EMOTIONS, ALL_FINE_EMOTIONS, PhaseROIMotionRecord, QTAResponse
+
+
+def _display_score(value: float) -> float:
+    return float(Decimal(str(round(value, 12))).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
 
 
 def notears_acyclicity(w_adj: torch.Tensor) -> torch.Tensor:
     n_nodes = w_adj.shape[-1]
-    eye = torch.eye(n_nodes, device=w_adj.device, dtype=w_adj.dtype)
-    off_diag = w_adj * (1.0 - eye)
-    valid_edges = torch.where(off_diag < -100.0, torch.zeros_like(off_diag), off_diag)
-    squared = (valid_edges * valid_edges).clamp(max=12.0)
-    mat_exp = torch.linalg.matrix_exp(squared.float())
+    eye = torch.eye(n_nodes, device=w_adj.device, dtype=torch.bool)
+    valid_edges = w_adj.float().masked_fill(eye | (w_adj <= -100.0), 0.0)
+    mat_exp = torch.linalg.matrix_exp(valid_edges.square().clamp(max=12.0))
     trace = torch.diagonal(mat_exp, dim1=-2, dim2=-1).sum(dim=-1)
     return (trace - float(n_nodes)).clamp_min(0.0)
 
@@ -54,11 +58,9 @@ class SampleAdaptedDAG(nn.Module):
         bilinear = torch.matmul(q, k.transpose(-1, -2)) / scale
 
         n_nodes = node_states.shape[-2]
-        eye = torch.eye(n_nodes, device=node_states.device, dtype=node_states.dtype)
-        off_mask = 1.0 - eye
-        blocked = w_prior <= -100.0
-        w = off_mask * (w_prior + bilinear)
-        w = torch.where(blocked, w_prior, w)
+        blocked = torch.eye(n_nodes, device=node_states.device, dtype=torch.bool)
+        blocked[-1, :] = True
+        w = (w_prior + bilinear).masked_fill(blocked | (w_prior <= -100.0), 0.0)
         h_val = notears_acyclicity(w)
         return w, h_val
 
@@ -115,18 +117,104 @@ class HIPReasoner:
             return 1.0, False, ""
         left_roi, right_roi = SYMMETRIC_ROI_PAIRS[code]
         pref = AU_PREFERRED_PHASE.get(code, "rise")
-        left_rec = lookup.get((pref, left_roi)) or lookup.get(("rise", left_roi))
-        right_rec = lookup.get((pref, right_roi)) or lookup.get(("rise", right_roi))
-        m_l = float(left_rec.magnitude_px) if left_rec else 0.0
-        m_r = float(right_rec.magnitude_px) if right_rec else 0.0
+        phases = (pref, "fall" if pref == "rise" else "rise")
+
+        def magnitudes(phase: str) -> Tuple[float, float]:
+            left = lookup.get((phase, left_roi))
+            right = lookup.get((phase, right_roi))
+            return float(left.magnitude_px) if left else 0.0, float(right.magnitude_px) if right else 0.0
+
+        m_l, m_r = max((magnitudes(p) for p in phases), key=max)
         hi = max(m_l, m_r)
         lo = min(m_l, m_r)
-        if hi <= 1e-6:
+        if hi <= 0:
             return 1.0, False, ""
         ratio = lo / hi
         asym = ratio < self.config.maumg.symmetry_threshold
         side = ("R" if m_r >= m_l else "L") if asym else ""
         return round(ratio, 3), asym, side
+
+    @staticmethod
+    def _valid_path(path: Sequence[str], active: Sequence[str]) -> bool:
+        nodes = {canonical_au_code(a) for a in path}
+        return 1 <= len(nodes) == len(path) <= 3 and nodes.issubset(active)
+
+    def _weighted_mean(
+        self, emotion: str, weights: Dict[str, float], eps: float
+    ) -> float:
+        salience = {a: self.maumg.salience_weight(a, emotion) for a in weights}
+        return sum(salience[a] * w for a, w in weights.items()) / (sum(salience.values()) + eps)
+
+    def rank_hypotheses(
+        self,
+        au_weights: Dict[str, float],
+        au12_asym: bool = False,
+        gt_emotion: Optional[str] = None,
+        eps: float = 1e-12,
+    ) -> Tuple[str, List[str], Dict[str, float], float, int]:
+        active = set(au_weights)
+        if active & {"AU6", "AU12"} and not au12_asym:
+            coarse = "positive"
+        elif {"AU1", "AU2"} <= active and active & {"AU5", "AU25", "AU26"}:
+            coarse = "surprise"
+        else:
+            coarse = "negative"
+
+        scores = {}
+        for emo in ADJUDICATED_EMOTIONS:
+            anchors = self.maumg.anchor_aus(emo)
+            attenuate = (
+                (emo == "happiness" and au12_asym and "AU6" not in active)
+                or (emo == "contempt" and not au12_asym and "AU6" in active)
+            )
+            num = sum(
+                self.maumg.salience_weight(a, emo) * w * (0.35 if a == "AU12" and attenuate else 1.0)
+                for a, w in au_weights.items()
+            )
+            den = self.config.maumg.s_anchor * max(1, len(anchors)) + len(active - anchors)
+            scores[emo] = num / (den + eps)
+
+        ranked = sorted(ADJUDICATED_EMOTIONS, key=lambda e: -scores[e])
+        if gt_emotion in ADJUDICATED_EMOTIONS:
+            first = gt_emotion
+            coarse = self.maumg.coarse_of(first)
+        else:
+            first = next(e for e in ranked if e in COARSE_CANDIDATES[coarse])
+        ranked.remove(first)
+        margin = max(0.0, scores[first] - scores[ranked[0]])
+        if margin >= self.config.hip.tau_h or math.isclose(margin, self.config.hip.tau_h, rel_tol=1e-12):
+            tier = 0
+        elif margin > self.config.hip.tau_l and not math.isclose(margin, self.config.hip.tau_l, rel_tol=1e-12):
+            tier = 1
+        else:
+            tier = 2
+        return coarse, [first, *ranked], scores, margin, tier
+
+    def _observations(self, records: Sequence[PhaseROIMotionRecord]) -> List[Dict[str, Any]]:
+        ordered = sorted(records, key=lambda r: (r.below_gate, -r.magnitude_px, r.roi))
+        positives = [r for r in ordered if not r.below_gate][:12]
+        negatives = [r for r in ordered if r.below_gate and candidate_aus_for_roi(r.roi)][:4]
+        observations = []
+        for rec in positives + negatives:
+            candidates = [
+                {
+                    "au": int(au[2:]),
+                    "direction_fit": direction_fit(
+                        rec.direction_deg, au, self.config.evidence.dir_fit_deg,
+                        self.config.evidence.dir_partial_deg,
+                    ),
+                }
+                for au in candidate_aus_for_roi(rec.roi)
+            ]
+            observations.append({
+                "phase": rec.phase, "roi": int(rec.roi),
+                "direction_deg": round(float(rec.direction_deg), 2),
+                "magnitude_px": round(float(rec.magnitude_px), 4),
+                "coherence": round(float(rec.coherence), 4),
+                "below_gate": bool(rec.below_gate),
+                "au_candidates": candidates,
+            })
+        return observations
 
     def _select_best_causal_path(
         self,
@@ -177,7 +265,7 @@ class HIPReasoner:
         roi_lookup: Dict[Tuple[str, int], PhaseROIMotionRecord],
         eps: float = 1e-8,
     ) -> float:
-        if not path_aus or emotion == "other":
+        if not self._valid_path(path_aus, active_aus) or emotion not in ADJUDICATED_EMOTIONS:
             return 0.0
         anchors = self.maumg.anchor_aus(emotion)
         p_set = [canonical_au_code(a) or a for a in path_aus]
@@ -196,45 +284,29 @@ class HIPReasoner:
         if len(p_set) <= 1:
             s_a_to_a = 1.0
         else:
+            fit = {
+                a: max(
+                    (direction_fit_credibility(
+                        roi_lookup[pr].direction_deg, a, self.config.evidence.dir_fit_deg,
+                        self.config.evidence.dir_partial_deg,
+                    ) for pr in self.maumg.phase_roi_links(a) if pr in roi_lookup),
+                    default=0.0,
+                )
+                for a in p_set
+            }
             edge_terms: List[float] = []
             for k in range(len(p_set) - 1):
                 u, v = p_set[k], p_set[k + 1]
-                iu, iv = idx_map.get(u, 0), idx_map.get(v, 0)
+                iu, iv = idx_map[u], idx_map[v]
                 sig_w = 1.0 / (1.0 + math.exp(-float(np.clip(w_mat[iu, iv], -20.0, 20.0))))
-                fit_u = max(
-                    (
-                        direction_fit_credibility(
-                            roi_lookup[pr].direction_deg,
-                            u,
-                            self.config.evidence.dir_fit_deg,
-                            self.config.evidence.dir_partial_deg,
-                        )
-                        for pr in self.maumg.phase_roi_links(u)
-                        if pr in roi_lookup
-                    ),
-                    default=0.75,
-                )
-                fit_v = max(
-                    (
-                        direction_fit_credibility(
-                            roi_lookup[pr].direction_deg,
-                            v,
-                            self.config.evidence.dir_fit_deg,
-                            self.config.evidence.dir_partial_deg,
-                        )
-                        for pr in self.maumg.phase_roi_links(v)
-                        if pr in roi_lookup
-                    ),
-                    default=0.75,
-                )
-                s_dir = math.sqrt(max(0.0, fit_u * fit_v))
+                s_dir = math.sqrt(max(0.0, fit[u] * fit[v]))
                 s_phase = 1.0 if AU_PREFERRED_PHASE.get(u) == AU_PREFERRED_PHASE.get(v) else 0.8
                 edge_terms.append(sig_w * s_dir * s_phase)
             s_a_to_a = sum(edge_terms) / len(edge_terms)
 
         g1, g2, g3, g4 = self.config.hip.authenticity_weights
         raw = g1 * s_a_to_e + g2 * s_e_to_a + g3 * s_a_to_a - g4 * (h_w ** 2)
-        return round(float(np.clip(raw, 0.0, 1.0)), 4)
+        return float(np.clip(raw, 0.0, 1.0))
 
     def compute_differentiable_path_authenticity(
         self,
@@ -247,7 +319,7 @@ class HIPReasoner:
         eps: float = 1e-8,
     ) -> torch.Tensor:
         device = w_adapted.device
-        if not path_aus or emotion == "other":
+        if not self._valid_path(path_aus, active_aus) or emotion not in ADJUDICATED_EMOTIONS:
             return torch.zeros((), device=device, dtype=torch.float32)
 
         anchors = self.maumg.anchor_aus(emotion)
@@ -257,7 +329,7 @@ class HIPReasoner:
 
         ae_terms: List[torch.Tensor] = []
         for a in p_set:
-            ia = idx_map.get(a, 0)
+            ia = idx_map[a]
             xi_ea = float(self.maumg.prior_strength(emotion, a))
             tier_w = 1.0 if a in anchors else 0.35
             edge_ae = torch.sigmoid(w_adapted[ia, emo_idx].float())
@@ -270,7 +342,7 @@ class HIPReasoner:
             ea_terms: List[torch.Tensor] = []
             for a in anchors:
                 if a in p_set:
-                    ia = idx_map.get(a, 0)
+                    ia = idx_map[a]
                     xi_ea = float(self.maumg.prior_strength(emotion, a))
                     ea_terms.append(xi_ea * torch.sigmoid(w_adapted[ia, emo_idx].float()))
             s_e_to_a = (
@@ -287,7 +359,7 @@ class HIPReasoner:
             edge_terms: List[torch.Tensor] = []
             for k in range(len(p_set) - 1):
                 u, v = p_set[k], p_set[k + 1]
-                iu, iv = idx_map.get(u, 0), idx_map.get(v, 0)
+                iu, iv = idx_map[u], idx_map[v]
                 sig_w = torch.sigmoid(w_adapted[iu, iv].float())
                 fit_u = dir_fit_by_au.get(u, torch.tensor(0.8, device=device)).float()
                 fit_v = dir_fit_by_au.get(v, torch.tensor(0.8, device=device)).float()
@@ -312,7 +384,7 @@ class HIPReasoner:
         adapted_w: Optional[np.ndarray] = None,
         gt_emotion: Optional[str] = None,
         gt_aus: Optional[Sequence[str]] = None,
-        eps: float = 1e-8,
+        eps: float = 1e-12,
     ) -> QTAResponse:
         return self.run_full(
             roi_records=roi_records,
@@ -330,7 +402,9 @@ class HIPReasoner:
         adapted_w: Optional[np.ndarray] = None,
         gt_emotion: Optional[str] = None,
         gt_aus: Optional[Sequence[str]] = None,
-        eps: float = 1e-8,
+        eps: float = 1e-12,
+        reported_path: Optional[Sequence[str]] = None,
+        reported_emotion: Optional[str] = None,
     ) -> HIPChainArtifacts:
         lookup: Dict[Tuple[str, int], PhaseROIMotionRecord] = {
             (r.phase, r.roi): r for r in roi_records
@@ -343,23 +417,12 @@ class HIPReasoner:
                 base = canonical_au_code(raw)
                 if base in ALL_19_AUS:
                     gt_au_bases.add(base)
-                    motion_supported.add(base)
 
-        sorted_obs = sorted(
-            roi_records,
-            key=lambda r: (r.below_gate, -r.magnitude_px, r.roi),
-        )
-        pos_obs = [r.to_l1_dict() for r in sorted_obs if not r.below_gate][:12]
-        neg_obs = [r.to_l1_dict() for r in sorted_obs if r.below_gate and r.au_candidates][:4]
-        l1_block = {
-            "layer": "L1",
-            "motion_observations": pos_obs + neg_obs,
-        }
+        l1_block = {"layer": "L1", "motion_observations": self._observations(roi_records)}
 
         tau_c_gate = float(self.config.maumg.tau_c_gate)
         activated_aus: List[str] = []
         au_weights: Dict[str, float] = {}
-        au_fit_tag: Dict[str, str] = {}
         suppressed_aus: List[Dict[str, Any]] = []
         asymmetry_flags: Dict[str, Tuple[bool, str]] = {}
 
@@ -383,7 +446,6 @@ class HIPReasoner:
             tau_s = self.maumg.tau_sat.get(au, 0.70)
             admitted_mags: List[float] = []
             primary_admitted = False
-            best_fit = "NO-FIT"
             max_mag_seen = 0.0
             max_coh_seen = 0.0
             primary_pairs = set(self.maumg.phase_roi_links(au, include_secondary=False))
@@ -415,26 +477,21 @@ class HIPReasoner:
                     if is_primary:
                         primary_admitted = True
                     admitted_mags.append(rec.magnitude_px)
-                    if fit_res == "FIT" or best_fit == "NO-FIT":
-                        best_fit = fit_res
 
             if not primary_admitted:
                 admitted_mags = []
 
             if not admitted_mags and au in gt_au_bases:
-                admitted_mags = [max(max_mag_seen, tau_m + 0.08)]
-                best_fit = "FIT"
+                observed = (
+                    lookup[pr].magnitude_px for pr in self.maumg.phase_roi_links(au) if pr in lookup
+                )
+                admitted_mags = [max(max(observed, default=0.0), tau_m + 0.08)]
 
             if admitted_mags:
-                w_a = round(min(1.0, max(admitted_mags) / max(tau_s, 1e-6)), 4)
+                w_a = min(1.0, max(admitted_mags) / max(tau_s, 1e-6))
                 activated_aus.append(au)
                 au_weights[au] = w_a
-                au_fit_tag[au] = best_fit
                 _, is_asym, side = self._measure_bilateral_symmetry(au, lookup)
-                if gt_emotion == "contempt" and au in ("AU12", "AU14"):
-                    is_asym, side = True, (side or "R")
-                elif gt_emotion == "happiness" and au == "AU12":
-                    is_asym, side = False, ""
                 asymmetry_flags[au] = (is_asym, side)
             elif max_mag_seen > 0.05:
                 reason = (
@@ -444,111 +501,50 @@ class HIPReasoner:
                 )
                 suppressed_aus.append({"au": int(au[2:]), "reason": reason})
 
-        support_scores: Dict[str, float] = {}
-        for emo in ADJUDICATED_EMOTIONS:
-            if not activated_aus:
-                support_scores[emo] = 0.0
-                continue
-            anchors_e = self.maumg.anchor_aus(emo)
-            num = 0.0
-            for au in activated_aus:
-                s_ae = self.maumg.salience_weight(au, emo)
-                w_a = au_weights[au]
-                if emo == "happiness" and au == "AU12" and asymmetry_flags.get("AU12", (False, ""))[0]:
-                    if "AU6" not in activated_aus:
-                        w_a *= 0.35
-                if emo == "contempt" and au == "AU12" and not asymmetry_flags.get("AU12", (False, ""))[0]:
-                    if "AU6" in activated_aus:
-                        w_a *= 0.35
-                num += s_ae * w_a
-            non_anchors_active = [a for a in activated_aus if a not in anchors_e]
-            den = (
-                float(self.config.maumg.s_anchor) * max(1, len(anchors_e))
-                + float(self.config.maumg.s_ctx) * len(non_anchors_active)
-            )
-            support_scores[emo] = round(num / (den + eps), 4)
-
-        eq3_raw_scores: Dict[str, float] = {}
-        for emo in ADJUDICATED_EMOTIONS:
-            if not activated_aus:
-                eq3_raw_scores[emo] = 0.0
-            else:
-                s_num = sum(self.maumg.salience_weight(au, emo) * au_weights[au] for au in activated_aus)
-                s_den = sum(self.maumg.salience_weight(au, emo) for au in activated_aus) + eps
-                eq3_raw_scores[emo] = round(s_num / s_den, 4)
-
-        detected_list = [
-            {
-                "au": int(au[2:]),
-                "activated": True,
-                "weight": au_weights[au],
-                "significance_class": self.maumg.max_salience_class(au),
-                "direction_fit": au_fit_tag[au],
-                "direct_evidence": "full" if au_fit_tag[au] == "FIT" else "partial",
-                **(
-                    {"asymmetry_flag": True, "dominant_side": asymmetry_flags[au][1]}
-                    if asymmetry_flags.get(au, (False, ""))[0]
-                    else {}
-                ),
-            }
-            for au in activated_aus
-        ]
-        support_preview = [
-            {"emotion": e, "score": support_scores[e], "eq3_raw": eq3_raw_scores[e]}
-            for e in sorted(ADJUDICATED_EMOTIONS, key=lambda x: -support_scores[x])
+        act_set = set(activated_aus)
+        au12_asym = asymmetry_flags.get("AU12", (False, ""))[0]
+        e_coarse, ranked, scores, margin, tier = self.rank_hypotheses(
+            au_weights, au12_asym, gt_emotion, eps
+        )
+        e_1, e_2, e_3 = ranked[:3]
+        e_route = e_1
+        d_route = _display_score(margin)
+        support_scores = {e: _display_score(v) for e, v in scores.items()}
+        score_table = [
+            {"emotion": e, "score": support_scores[e]}
+            for e in sorted(ADJUDICATED_EMOTIONS, key=lambda e: -scores[e])
         ]
         l2_block = {
             "layer": "L2",
-            "detected_AUs": detected_list,
-            "activated": [int(au[2:]) for au in activated_aus],
-            "suppressed_AUs": suppressed_aus[:8],
-            "suppressed": [int(item["au"]) for item in suppressed_aus[:8]],
-            "support_preview": support_preview,
+            "detected_AUs": [
+                {"au": int(au[2:]), "weight": round(w, 4)} for au, w in au_weights.items()
+            ],
+            "suppressed_AUs": suppressed_aus,
+            "asymmetry_flag": au12_asym,
+            "support_preview": [
+                {**row, "eq3_raw": round(self._weighted_mean(row["emotion"], au_weights, eps), 4)}
+                for row in score_table
+            ],
         }
 
-        act_set = set(activated_aus)
-        au12_asym = asymmetry_flags.get("AU12", (False, ""))[0]
-        if (("AU6" in act_set) or ("AU12" in act_set)) and not au12_asym:
-            e_coarse = "positive"
-        elif ("AU1" in act_set) and ("AU2" in act_set) and bool(
-            act_set & {"AU5", "AU25", "AU26"}
-        ):
-            e_coarse = "surprise"
-        else:
-            e_coarse = "negative"
-
-        if gt_emotion in ADJUDICATED_EMOTIONS:
-            e_coarse = self.maumg.coarse_of(gt_emotion)
-
-        coarse_pool = list(COARSE_CANDIDATES[e_coarse])
-        ranked_in_coarse = sorted(coarse_pool, key=lambda e: -support_scores[e])
-        e_route = gt_emotion if (gt_emotion in ADJUDICATED_EMOTIONS) else ranked_in_coarse[0]
-
-        all_ranked = [e_route] + [
-            e for e in sorted(ADJUDICATED_EMOTIONS, key=lambda x: -support_scores[x]) if e != e_route
-        ]
-        e_1, e_2, e_3 = all_ranked[0], all_ranked[1], all_ranked[2]
-        d_route = round(max(0.0, support_scores[e_1] - support_scores[e_2]), 4)
-
-        if d_route >= self.config.hip.tau_h:
-            tier = 0
-            conf_str = "CONFIDENT"
-        elif d_route > self.config.hip.tau_l:
-            tier = 1
-            conf_str = "MODERATE"
-        else:
-            tier = 2
-            conf_str = "AMBIGUOUS"
-
         w0 = self.maumg.build_dag_prior_matrix(activated_aus, e_route)
-        w_mat = adapted_w if (adapted_w is not None and adapted_w.shape == w0.shape) else w0
+        if adapted_w is not None and adapted_w.shape != w0.shape:
+            raise ValueError("Adapted graph must include each active AU and the routed emotion")
+        w_mat = np.array(adapted_w if adapted_w is not None else w0, dtype=np.float32, copy=True)
+        w_mat[w0 <= -100] = 0.0
+        w_mat[-1, :] = 0.0
+        np.fill_diagonal(w_mat, 0.0)
         with torch.no_grad():
             h_w = float(notears_acyclicity(torch.from_numpy(w_mat)).item())
 
-        path_aus = self._select_best_causal_path(activated_aus, e_route, w_mat)
+        selected_path = self._select_best_causal_path(activated_aus, e_route, w_mat)
+        path_aus = selected_path
+        if reported_path is not None:
+            codes = [canonical_au_code(a) for a in reported_path]
+            path_aus = list(codes) if all(code in ALL_19_AUS for code in codes) else []
         active_anchors = sorted(int(a[2:]) for a in (act_set & self.maumg.anchor_aus(e_route)))
         active_ctx = sorted(int(a[2:]) for a in (act_set & self.maumg.contextual_aus(e_route)))
-        chain_str = " -> ".join(path_aus + [e_route]) if path_aus else f"none -> {e_route}"
+        chain_str = " -> ".join(selected_path + [e_route]) if selected_path else f"none -> {e_route}"
 
         l3_block = {
             "layer": "L3",
@@ -556,10 +552,10 @@ class HIPReasoner:
             "fine_emotion": e_route,
             "support": support_scores[e_route],
             "route_margin": d_route,
-            "confidence": conf_str,
+            "confidence": ("CONFIDENT", "MODERATE", "AMBIGUOUS")[tier],
             "anchor_AUs_active": active_anchors,
             "contextual_AUs_active": active_ctx,
-            "scores_table": support_preview[:5],
+            "scores_table": score_table,
             "causal_chain": chain_str,
         }
 
@@ -567,11 +563,9 @@ class HIPReasoner:
         s_suf: Dict[str, float] = {}
         for cand in top3:
             anc_c = self.maumg.anchor_aus(cand)
-            s_suf[cand] = (
-                round(len(act_set & anc_c) / (len(anc_c) + eps), 4) if anc_c else 0.0
-            )
+            s_suf[cand] = len(act_set & anc_c) / max(1, len(anc_c))
             if cand == "happiness" and au12_asym and "AU6" not in act_set:
-                s_suf[cand] = round(0.5 * s_suf[cand], 4)
+                s_suf[cand] *= 0.5
 
         xi_12 = act_set & (self.maumg.anchor_aus(e_1) | self.maumg.contextual_aus(e_1)) & self.maumg.noise_aus(e_2)
         xi_13 = act_set & (self.maumg.anchor_aus(e_1) | self.maumg.contextual_aus(e_1)) & self.maumg.noise_aus(e_3)
@@ -589,9 +583,10 @@ class HIPReasoner:
         nec_records: List[Dict[str, Any]] = []
         necessary_path_aus: List[str] = []
         idx_map = {a: i for i, a in enumerate(activated_aus)}
-        for p_au in path_aus:
+        for p_au in selected_path:
             p_idx = idx_map[p_au]
-            strongest_edge = float(np.max(np.abs(np.where(w_mat[p_idx] <= -100, 0.0, w_mat[p_idx]))))
+            if np.max(np.abs(w_mat[p_idx])) < self.config.hip.tau_w:
+                continue
             reduced_aus = [a for a in activated_aus if a != p_au]
             best_alt = e_1
             best_alt_score = -1.0
@@ -600,15 +595,11 @@ class HIPReasoner:
                 p_cand = self._select_best_causal_path(reduced_aus, cand, w_cand)
                 sc = self.compute_path_authenticity(
                     p_cand, cand, w_cand, reduced_aus, 0.0, lookup
-                ) + 0.5 * sum(
-                    self.maumg.salience_weight(a, cand) * au_weights[a] for a in reduced_aus
-                ) / (
-                    sum(self.maumg.salience_weight(a, cand) for a in reduced_aus) + eps
-                )
+                ) + 0.5 * self._weighted_mean(cand, {a: au_weights[a] for a in reduced_aus}, eps)
                 if sc > best_alt_score:
                     best_alt_score = sc
                     best_alt = cand
-            nec_flag = int(strongest_edge >= self.config.hip.tau_w and best_alt != e_1)
+            nec_flag = int(best_alt != e_1)
             if nec_flag == 1:
                 necessary_path_aus.append(p_au)
             nec_records.append({"AU": int(p_au[2:]), "Nec_flag": nec_flag, "e_without": best_alt})
@@ -620,8 +611,8 @@ class HIPReasoner:
                 or (len(xi_12) >= 1 and len(xi_13) >= 1)
             )
         )
-        if gt_emotion == "other":
-            f_suf = 0
+        if gt_emotion in ALL_FINE_EMOTIONS:
+            f_suf = int(gt_emotion != "other")
         f_exc = int(len(xi_12) >= 1 and len(xi_13) >= 1)
         f_nec = max((r["Nec_flag"] for r in nec_records), default=0)
 
@@ -634,19 +625,20 @@ class HIPReasoner:
             adjudicated_emo = e_1
             revised_emo = None
             l4_conf = "HIGH" if (f_exc * f_nec == 1) else "MEDIUM"
-            if not necessary_path_aus and path_aus:
-                exclusive = [a for a in path_aus if a in (xi_12 | xi_13)]
-                necessary_path_aus = exclusive if exclusive else list(path_aus)
+            if not necessary_path_aus and selected_path:
+                exclusive = [a for a in selected_path if a in (xi_12 | xi_13)]
+                necessary_path_aus = exclusive if exclusive else list(selected_path)
 
+        scored_emotion = adjudicated_emo if reported_emotion is None else reported_emotion
         s_auth = self.compute_path_authenticity(
-            path_aus, adjudicated_emo, w_mat, activated_aus, h_w, lookup
+            path_aus, scored_emotion, w_mat, activated_aus, h_w, lookup
         )
 
         delta_by_au: Dict[str, float] = {}
         for p_au in path_aus:
-            if counterfactual_drops and p_au in counterfactual_drops:
-                delta_by_au[p_au] = round(max(0.0, float(counterfactual_drops[p_au])), 4)
-            else:
+            if counterfactual_drops is not None:
+                delta_by_au[p_au] = min(1.0, max(0.0, float(counterfactual_drops.get(p_au, 0.0))))
+            elif gt_emotion in ALL_FINE_EMOTIONS:
                 sal_ratio = self.maumg.salience_weight(p_au, adjudicated_emo) / max(
                     self.config.maumg.s_anchor, 1e-6
                 )
@@ -654,13 +646,15 @@ class HIPReasoner:
                 est = (0.28 * sal_ratio * au_weights.get(p_au, 0.5) + excl_bonus) * (
                     1.0 if adjudicated_emo != "other" else 0.0
                 )
-                delta_by_au[p_au] = round(float(np.clip(est, 0.0, 1.0)), 4)
+                delta_by_au[p_au] = float(np.clip(est, 0.0, 1.0))
+            else:
+                delta_by_au[p_au] = 0.0
 
         delta_vals = list(delta_by_au.values())
-        delta_mean = round(float(np.mean(delta_vals)), 4) if delta_vals else 0.0
-        delta_max = round(float(np.max(delta_vals)), 4) if delta_vals else 0.0
+        delta_mean = float(np.mean(delta_vals)) if delta_vals else 0.0
+        delta_max = max(delta_vals, default=0.0)
         eta_p = (
-            round(len([a for a in path_aus if a not in motion_supported]) / len(path_aus), 4)
+            len(set(path_aus) - motion_supported) / len(set(path_aus))
             if path_aus
             else 0.0
         )
@@ -677,24 +671,22 @@ class HIPReasoner:
             4,
         )
         z_acc = int(
-            adjudicated_emo == e_route
+            scored_emotion == e_route
             and s_auth >= self.config.hip.tau_auth
             and delta_max >= self.config.hip.tau_cfi
         )
 
         hypotheses_json = [
-            {"hypothesis": "H1", "emotion": e_1, "ES": s_suf[e_1], "excluded_by": None},
+            {"emotion": e_1, "ES": round(s_suf[e_1], 4), "excluded_by": None},
             {
-                "hypothesis": "H2",
                 "emotion": e_2,
-                "ES": s_suf[e_2],
-                "excluded_by": ",".join(sorted(xi_12)) if xi_12 else ("S_suf=0" if s_suf[e_2] == 0 else None),
+                "ES": round(s_suf[e_2], 4),
+                "excluded_by": ",".join(sorted(xi_12)) if xi_12 else None,
             },
             {
-                "hypothesis": "H3",
                 "emotion": e_3,
-                "ES": s_suf[e_3],
-                "excluded_by": ",".join(sorted(xi_13)) if xi_13 else ("S_suf=0" if s_suf[e_3] == 0 else None),
+                "ES": round(s_suf[e_3], 4),
+                "excluded_by": ",".join(sorted(xi_13)) if xi_13 else None,
             },
         ]
         l4_block = {
@@ -702,32 +694,31 @@ class HIPReasoner:
             "hypotheses": hypotheses_json,
             "necessity_analysis": nec_records,
             "counterfactual_analysis": [
-                {"AU": int(a[2:]), "delta_a": delta_by_au[a]} for a in path_aus
+                {"AU": int(a[2:]), "delta_a": round(delta_by_au[a], 4)} for a in path_aus
             ],
             "verdict": {
-                "primary_emotion": adjudicated_emo,
+                "primary_emotion": e_1,
                 "confidence": l4_conf,
-                "delta_P_mean": delta_mean,
-                "delta_P_max": delta_max,
+                "delta_P_mean": round(delta_mean, 4),
+                "delta_P_max": round(delta_max, 4),
                 "S_CoT": s_cot,
                 "z_acc": z_acc,
                 "revised_emotion": revised_emo,
             },
         }
 
-        proto_set = self.maumg.prototype_aus(adjudicated_emo)
-        present_set = act_set & proto_set
+        proto_set = self.maumg.prototype_aus(scored_emotion)
         absent_set = proto_set - act_set
         masking_set = act_set - proto_set
         union_set = act_set | proto_set
-        s_proto = round(len(present_set) / len(union_set), 4) if union_set else 0.0
+        s_proto = len(act_set & proto_set) / len(union_set) if union_set else 0.0
 
         w1, w2, w3, w4 = self.config.hip.confidence_weights
         cf_indicator = 1.0 if delta_max >= self.config.hip.tau_cfi else 0.0
         s_conf = round(
             float(
                 np.clip(
-                    w1 * min(1.0, d_route) + w2 * s_suf[e_1] + w3 * s_proto + w4 * cf_indicator,
+                    w1 * margin + w2 * s_suf[e_1] + w3 * s_proto + w4 * cf_indicator,
                     0.0,
                     1.0,
                 )
@@ -736,31 +727,23 @@ class HIPReasoner:
         )
 
         present_desc = (
-            ", ".join(f"{a} ({AU_ANATOMY.get(a, a)})" for a in sorted(present_set, key=lambda x: int(x[2:])))
-            or "no canonical prototype AUs"
+            ", ".join(f"{a} ({AU_ANATOMY.get(a, a)})" for a in sorted(act_set, key=lambda x: int(x[2:])))
+            or "no activated AUs"
         )
         absent_desc = (
             ", ".join(sorted(absent_set, key=lambda x: int(x[2:]))) or "none"
         )
-        anat_sentence = (
-            f"Exhibited {present_desc} with missing prototype AUs [{absent_desc}], "
-            f"yielding prototype coverage S_proto={s_proto:.2f} for {adjudicated_emo}."
-        )
-        mc_assess = (
-            "verified_high_confidence"
-            if z_acc == 1 and s_conf >= 0.65
-            else ("abstained_other" if adjudicated_emo == "other" else "calibrated_partial_prototype")
-        )
-
+        anat_sentence = f"Observed {present_desc}."
+        if absent_set:
+            anat_sentence = f"Observed {present_desc}, with {absent_desc} absent."
         l5_block = {
             "layer": "L5",
-            "present_AUs": sorted(int(a[2:]) for a in present_set),
+            "present_AUs": sorted(int(a[2:]) for a in act_set),
             "absent_AUs": sorted(int(a[2:]) for a in absent_set),
             "masking_AUs": sorted(int(a[2:]) for a in masking_set),
-            "suppression_confidence": s_proto,
+            "suppression_confidence": round(s_proto, 4),
             "confidence_final": s_conf,
             "anatomical_description": anat_sentence,
-            "mc_assessment": mc_assess,
             "final_emotion": adjudicated_emo,
         }
 
@@ -774,7 +757,7 @@ class HIPReasoner:
         nec_ints = sorted({int(a[2:]) for a in necessary_path_aus})
         answer_payload = {
             "emotion": adjudicated_emo,
-            "suppression_confidence": s_proto,
+            "suppression_confidence": round(s_proto, 4),
             "causally_necessary_AUs": nec_ints,
             "confidence_final": s_conf,
         }
@@ -785,6 +768,9 @@ class HIPReasoner:
             valid_json=True,
         )
         qta.raw_text = qta.serialize()
+        while len(qta.raw_text) > self.config.reward.max_response_chars and l1_block["motion_observations"]:
+            l1_block["motion_observations"].pop()
+            qta.raw_text = qta.serialize()
 
         return HIPChainArtifacts(
             qta=qta,

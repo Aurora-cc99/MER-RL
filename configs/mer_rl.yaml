@@ -78,7 +78,7 @@ hip:
   authenticity_weights: [0.3333333333, 0.3333333333, 0.3333333333, 0.10]
   credibility_weights: [0.40, 0.20, 0.30, 0.10]
   confidence_weights: [0.30, 0.30, 0.20, 0.20]
-  cfi_intervention: "anchor_zeroing"
+  cfi_intervention: "token_mask"
   enforce_token_causal_mask: true
 
 sft:
@@ -155,7 +155,7 @@ rpgpo:
   group_size: 4
   eps_clip: 0.20
   beta_kl: 0.01
-  beta_pref: 0.10
+  beta_cgpr: 0.10
   gamma_leak: 0.25
   learning_rate: 0.000005
   prompts_per_batch: 8
@@ -170,7 +170,7 @@ cgpr:
   enabled: true
   learning_rate: 0.000002
   pairs_per_batch: 16
-  beta_pref: 0.10
+  beta_cgpr: 0.10
   gamma_m: 0.15
   total_steps: 400
   prioritize_shared_anchors: true

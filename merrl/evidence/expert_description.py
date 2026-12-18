@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import logging
 import math
 import sys
 from pathlib import Path
@@ -29,8 +28,6 @@ from ..knowledge.au_anatomy import (
 from ..knowledge.maumg import MAUMGGuide
 from ..schemas import PhaseROIMotionRecord
 
-LOGGER = logging.getLogger(__name__)
-
 STABLE_68_INDICES: Tuple[int, ...] = tuple(range(0, 17)) + (27, 28, 29, 30)
 
 _DLIB_CACHE: Dict[str, Any] = {"detector": None, "predictors": {}}
@@ -41,14 +38,13 @@ def detect_68_landmarks(
     image_rgb: np.ndarray,
     dlib_predictor_path: str = "",
 ) -> Optional[np.ndarray]:
-    pred_path = (dlib_predictor_path or "").strip()
-    if not pred_path or not Path(pred_path).is_file():
+    pred_path = str(dlib_predictor_path or "").strip()
+    if not pred_path:
         return None
-    try:
-        import cv2
-        import dlib
-    except ImportError:
-        return None
+    if not Path(pred_path).is_file():
+        raise FileNotFoundError(f"Missing paths.dlib_predictor: {pred_path}")
+    import cv2
+    import dlib
 
     if _DLIB_CACHE["detector"] is None:
         _DLIB_CACHE["detector"] = dlib.get_frontal_face_detector()
@@ -68,6 +64,25 @@ def detect_68_landmarks(
     return np.array([[shape.part(i).x, shape.part(i).y] for i in range(68)], dtype=np.float64)
 
 
+def _load_flow_weights(path: Path) -> Dict[str, torch.Tensor]:
+    weights = torch.load(path, map_location="cpu", weights_only=True)
+    if isinstance(weights, dict):
+        weights = weights.get("state_dict", weights)
+    if not isinstance(weights, dict) or not weights:
+        raise ValueError(f"Expected a model state dictionary in {path}")
+    return {k.removeprefix("module."): v for k, v in weights.items()}
+
+
+def _validate_flow(flow: np.ndarray, shape: Tuple[int, int]) -> np.ndarray:
+    expected = (*shape, 2)
+    if not isinstance(flow, np.ndarray) or flow.shape != expected or min(shape) <= 0:
+        raise ValueError(f"Expected dense flow of shape {expected}, got {getattr(flow, 'shape', None)}")
+    flow = flow.astype(np.float32, copy=False)
+    if not np.isfinite(flow).all():
+        raise ValueError("Optical flow contains nonfinite values")
+    return flow
+
+
 class MEFlowNetExtractor:
 
     def __init__(
@@ -78,39 +93,39 @@ class MEFlowNetExtractor:
     ) -> None:
         ckpt_file = Path(meflownet_ckpt)
         if not ckpt_file.is_file():
-            raise FileNotFoundError(f"MEFlowNet checkpoint not found: {ckpt_file}")
-
-        tp_dir = str(THIRD_PARTY_MELLM_DIR)
-        if tp_dir not in sys.path:
-            sys.path.insert(0, tp_dir)
+            raise FileNotFoundError(f"MEFlowNet requires paths.meflownet_ckpt: {ckpt_file}")
+        depth_file = Path(depth_anything_ckpt) if depth_anything_ckpt else None
+        if depth_file and not depth_file.is_file():
+            raise FileNotFoundError(f"Missing paths.depth_anything_ckpt: {depth_file}")
 
         cfg_json_path = THIRD_PARTY_MELLM_DIR / "config" / "meflownet.json"
-        cfg_dict = json.loads(cfg_json_path.read_text(encoding="utf-8"))
-        ns = argparse.Namespace(**cfg_dict)
-
-        from model.meflownet import MEFlowNet
+        ns = argparse.Namespace(**json.loads(cfg_json_path.read_text(encoding="utf-8")))
+        paths = [str(THIRD_PARTY_MELLM_DIR)]
+        if (
+            depth_file and depth_file.parent.name == "depth_anything_v2"
+            and depth_file.with_name("dpt.py").is_file()
+        ):
+            paths.append(str(depth_file.resolve().parent.parent))
+        original_path = sys.path[:]
+        sys.path[:0] = paths
+        try:
+            from model.meflownet import MEFlowNet
+            self.model = MEFlowNet(ns)
+        finally:
+            sys.path[:] = original_path
 
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.model = MEFlowNet(ns)
-
-        if depth_anything_ckpt and Path(depth_anything_ckpt).is_file():
-            da_state = torch.load(depth_anything_ckpt, map_location="cpu")
-            target_da = getattr(self.model.da_feature, "depth_anything", self.model.da_feature)
-            target_da.load_state_dict(da_state, strict=False)
-
-        raw_state = torch.load(str(ckpt_file), map_location="cpu")
-        if isinstance(raw_state, dict) and "state_dict" in raw_state:
-            raw_state = raw_state["state_dict"]
-        cleaned_state = {
-            (k[7:] if k.startswith("module.") else k): v for k, v in raw_state.items()
-        }
-        self.model.load_state_dict(cleaned_state, strict=False)
+        state = _load_flow_weights(ckpt_file)
+        if depth_file:
+            for key, value in _load_flow_weights(depth_file).items():
+                state.setdefault(f"da_feature.depth_anything.{key}", value)
+        self.model.load_state_dict(state, strict=True)
         self.model.to(self.device).eval()
 
     @torch.no_grad()
     def compute_expression_flow(self, src_rgb: np.ndarray, dst_rgb: np.ndarray) -> np.ndarray:
-        img1 = torch.from_numpy(src_rgb).float().permute(2, 0, 1).unsqueeze(0).to(self.device)
-        img2 = torch.from_numpy(dst_rgb).float().permute(2, 0, 1).unsqueeze(0).to(self.device)
+        img1 = torch.from_numpy(np.ascontiguousarray(src_rgb)).float().permute(2, 0, 1).unsqueeze(0).to(self.device)
+        img2 = torch.from_numpy(np.ascontiguousarray(dst_rgb)).float().permute(2, 0, 1).unsqueeze(0).to(self.device)
         outputs = self.model(img1, img2)
         expr_flow = outputs["expression_flow"][-1][0]
         return expr_flow.permute(1, 2, 0).detach().cpu().numpy().astype(np.float32)
@@ -251,12 +266,45 @@ def compute_two_phase_flow(
     method: str = "meflownet",
     paths_cfg: Optional[PathsConfig] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
+    method = str(method).strip().lower().replace("-", "")
+    if method not in {"meflownet", "tvl1", "farneback"}:
+        raise ValueError(f"Unknown flow estimator {method!r}. Use meflownet, tvl1 or farneback.")
+    shape = onset_rgb.shape
+    if shape != apex_rgb.shape or shape != offset_rgb.shape or len(shape) not in (2, 3) or min(shape) < 1:
+        raise ValueError("Onset, apex and offset frames must have identical nonempty dimensions")
+    if len(shape) == 3 and shape[2] != 3:
+        raise ValueError("Expected RGB frames with three channels")
+    paths = paths_cfg or PathsConfig()
+    if method == "meflownet":
+        if len(shape) != 3:
+            raise ValueError("MEFlowNet requires RGB input")
+        ckpt = paths.meflownet_ckpt or ""
+        depth = paths.depth_anything_ckpt or ""
+        if not Path(ckpt).is_file():
+            raise FileNotFoundError(f"MEFlowNet requires paths.meflownet_ckpt: {ckpt!r}")
+        cache_key = f"{Path(ckpt).resolve()}|{Path(depth).resolve() if depth else ''}"
+        if cache_key not in _MEFLOWNET_CACHE:
+            _MEFLOWNET_CACHE[cache_key] = MEFlowNetExtractor(ckpt, depth)
+        extractor = _MEFLOWNET_CACHE[cache_key]
+        rise = extractor.compute_expression_flow(onset_rgb, apex_rgb)
+        fall = extractor.compute_expression_flow(apex_rgb, offset_rgb)
+        return _validate_flow(rise, shape[:2]), _validate_flow(fall, shape[:2])
+
     import cv2
 
-    meflow_ckpt = (paths_cfg.meflownet_ckpt if paths_cfg else "") or ""
-    depth_ckpt = (paths_cfg.depth_anything_ckpt if paths_cfg else "") or ""
-    dlib_ckpt = (paths_cfg.dlib_predictor if paths_cfg else "") or ""
+    tvl1 = None
+    if method == "tvl1":
+        optflow = getattr(cv2, "optflow", None)
+        factory = getattr(optflow, "DualTVL1OpticalFlow_create", None) or getattr(
+            optflow, "createOptFlow_DualTVL1", None
+        )
+        if not callable(factory):
+            raise RuntimeError("TV-L1 requires OpenCV optflow from opencv-contrib-python")
+        tvl1 = factory()
+        if tvl1 is None:
+            raise RuntimeError("OpenCV failed to initialize TV-L1")
 
+    dlib_ckpt = paths.dlib_predictor
     if landmarks_onset is None and dlib_ckpt:
         landmarks_onset = detect_68_landmarks(onset_rgb, dlib_ckpt)
     if landmarks_apex is None and dlib_ckpt:
@@ -264,33 +312,17 @@ def compute_two_phase_flow(
     if landmarks_offset is None and dlib_ckpt:
         landmarks_offset = detect_68_landmarks(offset_rgb, dlib_ckpt)
 
-    if method == "meflownet" and meflow_ckpt.strip() and Path(meflow_ckpt).is_file():
-        cache_key = f"{meflow_ckpt}|{depth_ckpt}"
-        if cache_key not in _MEFLOWNET_CACHE:
-            _MEFLOWNET_CACHE[cache_key] = MEFlowNetExtractor(meflow_ckpt, depth_ckpt)
-        extractor: MEFlowNetExtractor = _MEFLOWNET_CACHE[cache_key]
-        rise = extractor.compute_expression_flow(onset_rgb, apex_rgb)
-        fall = extractor.compute_expression_flow(apex_rgb, offset_rgb)
-        return rise, fall
-
     def _pair_flow(img_a: np.ndarray, img_b: np.ndarray) -> np.ndarray:
         gray_a = cv2.cvtColor(img_a, cv2.COLOR_RGB2GRAY) if img_a.ndim == 3 else img_a
         gray_b = cv2.cvtColor(img_b, cv2.COLOR_RGB2GRAY) if img_b.ndim == 3 else img_b
-        if method == "tvl1" and hasattr(cv2, "optflow"):
-            tvl1 = cv2.optflow.DualTVL1OpticalFlow_create()
-            return tvl1.calc(gray_a, gray_b, None).astype(np.float32)
-        return cv2.calcOpticalFlowFarneback(
-            gray_a,
-            gray_b,
-            None,
-            pyr_scale=0.5,
-            levels=3,
-            winsize=15,
-            iterations=3,
-            poly_n=5,
-            poly_sigma=1.2,
-            flags=0,
-        ).astype(np.float32)
+        if tvl1 is not None:
+            flow = tvl1.calc(gray_a, gray_b, None)
+        else:
+            flow = cv2.calcOpticalFlowFarneback(
+                gray_a, gray_b, None, pyr_scale=0.5, levels=3, winsize=15,
+                iterations=3, poly_n=5, poly_sigma=1.2, flags=0,
+            )
+        return _validate_flow(flow, shape[:2])
 
     rise = compensate_rigid_head_flow(
         _pair_flow(onset_rgb, apex_rgb), landmarks_onset, landmarks_apex
@@ -377,6 +409,8 @@ class ExpertDescriptionAnalyzer:
                     else 0.0
                 )
 
+            m_pr, c_pr = round(m_pr, 4), round(c_pr, 4)
+            theta_pr = round(theta_pr, 2) % 360.0
             below_gate = bool(m_pr <= self.cfg.mag_gate_px)
             km = self.magnitude_credibility(m_pr)
             kc = self.coherence_credibility(c_pr)
@@ -405,11 +439,11 @@ class ExpertDescriptionAnalyzer:
                     phase=phase,
                     roi=r_idx,
                     region_name=region_name,
-                    direction_deg=round(theta_pr, 2),
+                    direction_deg=theta_pr,
                     direction_label=compass_sector_label(theta_pr),
-                    magnitude_px=round(m_pr, 4),
+                    magnitude_px=m_pr,
                     magnitude_class=self.classify_magnitude(m_pr),
-                    coherence=round(c_pr, 4),
+                    coherence=c_pr,
                     coherence_label=self.classify_coherence(c_pr),
                     below_gate=below_gate,
                     kappa_m=km,
@@ -426,7 +460,11 @@ class ExpertDescriptionAnalyzer:
         fall_flow: np.ndarray,
         landmarks_68: Optional[np.ndarray] = None,
     ) -> List[PhaseROIMotionRecord]:
+        if rise_flow.ndim != 3:
+            raise ValueError("Expected dense rise flow of shape (height, width, 2)")
         h, w = rise_flow.shape[:2]
+        rise_flow = _validate_flow(rise_flow, (h, w))
+        fall_flow = _validate_flow(fall_flow, (h, w))
         boxes = build_29_roi_boxes(landmarks_68, w, h)
         return self.measure_phase_flow(rise_flow, "rise", boxes) + self.measure_phase_flow(
             fall_flow, "fall", boxes
@@ -525,6 +563,7 @@ class ExpertDescriptionModule(nn.Module):
         eps: float = 1e-6,
     ) -> torch.Tensor:
         w_cfg = self.cfg.flow_loss_weights
+        raw_descriptors = raw_descriptors.float()
         gt_mag = raw_descriptors[..., 2]
         gt_sin = raw_descriptors[..., 3]
         gt_cos = raw_descriptors[..., 4]
@@ -544,57 +583,57 @@ class ExpertDescriptionModule(nn.Module):
         s_trend = (
             float(w_cfg.lambda_trend_cls) * p_correct_sector
             + 0.5 * float(w_cfg.lambda_theta_cos) * (1.0 + cos_diff)
-        ).clamp(min=eps, max=1.0)
+        ).clamp(min=0.0, max=1.0)
 
         km_pred = preds["kappa_m_pred"].float()
         prior_recall = torch.sigmoid(8.0 * (km_pred - 0.15)) * (gt_mag > self.cfg.mag_gate_px).float() + (
             (1.0 - km_pred) * (gt_mag <= self.cfg.mag_gate_px).float()
         )
         s_energy = (
-            0.5 * prior_recall.clamp(min=eps, max=1.0)
+            0.5 * prior_recall
             + 0.5 * torch.exp(-torch.abs(km_pred - gt_km) / max(w_cfg.temp_mag, 1e-4))
-        ).clamp(min=eps, max=1.0)
+        ).clamp(min=0.0, max=1.0)
 
         coh_pred = preds["coherence_pred"].float()
         coh_kernel = torch.exp(-torch.abs(coh_pred - gt_coh) / 0.25)
         fit_kernel = torch.exp(-(1.0 - cos_diff) / 0.50)
-        s_cons = (0.5 * (coh_kernel + fit_kernel)).clamp(min=eps, max=1.0)
+        s_cons = 0.5 * (coh_kernel + fit_kernel)
 
-        valid_mask = (gt_mag > 0.02).float()
-        if float(valid_mask.sum().item()) < 1.0:
-            valid_mask = torch.ones_like(gt_mag)
+        valid_mask = gt_mag > 0.02
+        valid_mask = valid_mask | ~valid_mask.any(dim=-1, keepdim=True)
 
         log_term = (
             float(w_cfg.omega_trend) * torch.log(s_trend + eps)
             + float(w_cfg.omega_energy) * torch.log(s_energy + eps)
             + float(w_cfg.omega_cons) * torch.log(s_cons + eps)
         )
-        loss = -(log_term * valid_mask).sum() / valid_mask.sum().clamp_min(1.0)
-        return loss
+        loss = -(log_term * valid_mask).sum(dim=-1) / valid_mask.sum(dim=-1).clamp_min(1)
+        return loss.mean()
 
     def differentiable_au_direction_fit(
         self,
         preds: Dict[str, torch.Tensor],
         au: str,
     ) -> torch.Tensor:
-        rois = linked_rois_of(au, include_secondary=False) or linked_rois_of(au, True)
-        sectors = AU_CANONICAL_DIRS.get(au, (90.0,))
-        angle_vec = preds["angle_vec"][0]
-        roi_indices = [r - 1 for r in rois] + [N_ROI + (r - 1) for r in rois]
-        pred_vecs = angle_vec[roi_indices]
-
-        best_sims: List[torch.Tensor] = []
-        for ref_deg in sectors:
-            rad = math.radians(float(ref_deg))
-            ref_v = torch.tensor(
-                [math.sin(rad), math.cos(rad)],
-                device=angle_vec.device,
-                dtype=angle_vec.dtype,
-            )
-            cos_sim = (pred_vecs * ref_v).sum(dim=-1)
-            best_sims.append(0.5 * (1.0 + cos_sim))
-        stacked = torch.stack(best_sims, dim=0).amax(dim=0)
-        return stacked.mean().clamp(0.05, 1.0)
+        rois = linked_rois_of(au, include_secondary=False)
+        indices = [phase + r - 1 for phase in (0, N_ROI) for r in rois]
+        vectors = preds["angle_vec"][..., indices, :].float()
+        valid = vectors.abs().sum(dim=-1) > 0
+        sine, cosine = vectors.unbind(dim=-1)
+        angles = torch.rad2deg(torch.atan2(sine, cosine.masked_fill(~valid, 1.0)))
+        reference = angles.new_tensor(AU_CANONICAL_DIRS[au])
+        delta = ((angles.unsqueeze(-1) - reference + 180) % 360 - 180).abs().amin(dim=-1)
+        full, partial = self.cfg.dir_fit_deg, self.cfg.dir_partial_deg
+        fit = torch.where(
+            delta <= full,
+            1.0 - 0.25 * delta / full,
+            torch.where(
+                delta <= partial,
+                0.75 - 0.45 * (delta - full) / (partial - full),
+                0.20 * (180 - delta) / (180 - partial),
+            ),
+        )
+        return fit.masked_fill(~valid, 0.0).amax(dim=-1).mean()
 
 
 __all__ = [

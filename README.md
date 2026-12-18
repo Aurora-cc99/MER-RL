@@ -31,74 +31,62 @@
 
 ## Why MER-RL
 
-Generative micro-expression understanding (**MEU**) requires attributing subtle, low-amplitude facial emotions to causally supporting FACS Action Units (**AUs**) and regional motion. Standard MLLMs often hallucinate ungrounded AU chains on shared-anchor emotions, while outcome-only reinforcement learning rewards guessed labels without verifying intermediate reasoning.
+Different emotions can share facial action units (AUs). MER-RL uses regional motion to distinguish these emotions and checks which AUs support its prediction.
 
-MER-RL couples dual-channel facial motion evidence, token-masked causal reasoning, and stage-wise policy alignment:
-
-- **Dual-Channel Evidence & ME-ECIS:** pairs 29-ROI optical-flow motion descriptors (**Expert-Description**) with FACS-routed spatio-temporal AU tokens (**Expert-Graph**) over structured Q-T-A causal instructions.
-- **Token-Masked Five-Layer HIP:** enforces strict layerwise visibility via $\mathbf{M}_{\mathrm{causal}}$ during both training and inference, auditing AU necessity via fold-isolated MAUMG priors and counterfactual token masking ($\mathbf{M}^{(a)}_{\mathrm{cfi}}$).
-- **RPGPO & CGPR Alignment:** assigns four-dimensional verifiable rewards to exact HIP spans with verifier-gated backward return accumulation and cross-group preference refinement.
+- **Dual-channel evidence.** Expert-Graph encodes AU appearance across keyframes. Expert-Description measures optical flow in 29 facial regions before and after the apex.
+- **Hierarchical reasoning.** HIP maps motion to AUs, ranks candidate emotions, and masks each AU on the reported path to measure its influence.
+- **Policy alignment.** RPGPO compares responses within each group using four rewards. CGPR pairs verified and rejected responses across groups.
 
 ## MER-RL in One Run
 
-Under the token-level causal mask $\mathbf{M}_{\mathrm{causal}}$, each HIP layer attends only to its immediate predecessor and the AU evidence admitted by preceding gates, serializing five structured JSON blocks inside `<think>...</think>` followed by four verifiable decision fields inside `<answer>...</answer>`:
+Each ME-ECIS example pairs a question with five HIP stages in `<think>` and a structured `<answer>`. A token mask limits each stage to the instruction, its own history, the preceding stage, and the evidence below.
 
-| HIP Layer | JSON Block | Core Responsibility | Admitted Prefix Evidence ($\mathcal{X}_l$) |
-| :--- | :--- | :--- | :--- |
-| **L1** | `perception` | Serialize 29-ROI motion trend, energy, coherence, and sub-gate negative evidence | Instruction + all static/dynamic tokens |
-| **L2** | `mapping` | Gate candidate AUs by direction fit, magnitude, and coherence; check bilateral symmetry; score $\mathrm{Sup}(e)$ | Instruction + evidence restricted to $\mathcal{A}_m$ |
-| **L3** | `causal` | Anchor-gated coarse routing, fine routing $e_{\mathrm{route}}$, margin tiering, and sample-adapted DAG path selection | Instruction + evidence restricted to $\hat{\mathcal{A}}$ |
-| **L4** | `counterfactual` | Adjudicate top-3 hypotheses via sufficiency, mutual exclusion, path deletion, and counterfactual token masking | Instruction + evidence restricted to $\hat{\mathcal{A}}$ (minus $\mathcal{T}(a)$ under $\mathbf{M}^{(a)}_{\mathrm{cfi}}$) |
-| **L5** | `meta_cognition` | Match expressed AUs against canonical emotion prototype and calibrate final confidence | Instruction + evidence restricted to $\hat{\mathcal{A}}$ |
-| **Answer** | `<answer>` | Emit `emotion`, `suppression_confidence`, `causally_necessary_AUs`, and `confidence_final` | Instruction + evidence restricted to $\hat{\mathcal{A}}$ |
+| Stage | Output | Operation | Visible evidence |
+| --- | --- | --- | --- |
+| L1 | `perception` | Describe regional motion in both phases | All appearance and motion tokens |
+| L2 | `mapping` | Identify AUs and score emotion support | Motion-supported AUs |
+| L3 | `causal` | Route hypotheses and select an AU path | Active AUs |
+| L4 | `counterfactual` | Verify the top three candidates and test AU necessity | Active AUs with one AU masked per test |
+| L5 | `meta_cognition` | Estimate prototype coverage and calibrate confidence | Active AUs |
+| Answer | `<answer>` | Report the emotion, necessary AUs, coverage, and confidence | Active AUs |
 
 ## Models
 
-MER-RL defaults to `Qwen3-VL-8B` for full Token-Masked SFT + RPGPO + CGPR alignment, and also supports open-weight MLLM backbones evaluated in zero-shot and `+HIP` instruction-transfer experiments:
+| Setting | Model keys |
+| --- | --- |
+| MER-RL | `Qwen3-VL-8B` with LoRA rank 64 for SFT and 16 for policy alignment |
+| Zero-shot and HIP instruction tuning | `Gemma-4-31B`, `Gemma-7B`, `Qwen2.5-VL-7B`, `LLaVA-1.5-7B` |
+| Additional zero-shot baselines | `Qwen2.5-VL-32B`, `InternVL3.5-14B` |
 
-| Model | Config key | Default Role / Evaluation Setting | SFT / RPGPO LoRA |
-| --- | --- | --- | --- |
-| Qwen3-VL-8B-Instruct | `Qwen3-VL-8B` | **default MER-RL backbone** | SFT `r=64` (`alpha=128`), RPGPO `r=16` |
-| Gemma-4-31B | `Gemma-4-31B` | Zero-shot & `+HIP` instruction-tuned baseline | SFT `r=64` (`r=32` low-VRAM) |
-| Qwen2.5-VL-32B-Instruct | `Qwen2.5-VL-32B` | 32B zero-shot MLLM baseline | SFT `r=64` |
-| InternVL3.5-14B | `InternVL3.5-14B` | 14B zero-shot MLLM baseline | SFT `r=64` |
-| Qwen2.5-VL-7B-Instruct | `Qwen2.5-VL-7B` | 7B zero-shot & `+HIP` transfer backbone | SFT `r=64`, RPGPO `r=16` |
-| Gemma-7B-Instruct | `Gemma-7B` | 7B zero-shot & `+HIP` transfer backbone | SFT `r=64` |
-| LLaVA-1.5-7B | `LLaVA-1.5-7B` | 7B VLM zero-shot & `+HIP` transfer backbone | SFT `r=64` |
+## Hardware
 
-## Hardware Requirements
-
-Full three-stage training (`SFT -> RPGPO -> CGPR`) with `Qwen3-VL-8B` in `bfloat16` with gradient checkpointing and LoRA (`r=64` in SFT, `r=16` in RPGPO/CGPR) runs on **two NVIDIA A100 GPUs (80 GB VRAM each)** for high-throughput group rollouts or a single **48–80 GB GPU**; 4-bit NF4 quantized inference runs comfortably on a single **24 GB GPU**.
-
-| Setup | VRAM | Notes |
-| --- | --- | --- |
-| 2× A100 80 GB | 160 GB | **recommended** — full LOSO/LODO sweeps with `Qwen3-VL-8B` Token-Masked SFT (`r=64`) + RPGPO (`G=4`, `r=16`) + CGPR |
-| 1× 48–80 GB GPU | 48–80 GB | single-GPU `Qwen3-VL-8B` bf16 SFT + RPGPO training |
-| 1× 24 GB GPU | 24 GB | `Qwen3-VL-8B` / `Qwen2.5-VL-7B` inference or 4-bit NF4 LoRA runs |
+The reported training setup uses two NVIDIA A100 GPUs with 80 GB each.
 
 ## Datasets & Protocols
 
-MER-RL organizes public micro-expression benchmarks into structured ME-ECIS causal instruction instances under strict fold isolation (held-out LOSO subjects, held-out LODO datasets, and DFME-Test-A/B never enter SFT, RPGPO, CGPR, or MAUMG prior estimation):
+ME-ECIS covers 4,253 clips across five benchmarks. Each fold excludes held-out subjects or datasets from prior estimation and training. DFME Test-A and Test-B are reserved for evaluation.
 
 | Key | Benchmark | Subjects / Samples | Resolution | Access |
 | --- | --- | --- | --- | --- |
 | `casme2` | CASME II | 35 subj / 255 clips | 640×480 | <http://casme.psych.ac.cn/casme/e2> |
+| `samm` | SAMM | 32 subj / 159 clips | 2040×1088 | Access by request |
 | `casme3` | CAS(ME)³ (Part A) | 100 subj / 943 clips | 1280×720 | <http://casme.psych.ac.cn/casme/e4> |
 | `dfme` | DFME (Train / Test-A / Test-B) | 72 subj / 1,856 train (1,118 7-cls) + 474 Test-A + 299 Test-B | 1024×768 | <https://mea-lab-421.github.io/> |
 | `4dme` | 4DME | 65 subj / 267 clips | 1280×720 | <https://ieeexplore.ieee.org/document/9796028> |
 
-AU detection uniformly evaluates the **12 core AUs**: `AU1`, `AU2`, `AU4`, `AU5`, `AU6`, `AU7`, `AU9`, `AU10`, `AU12`, `AU14`, `AU15`, and `AU17`.
+The **12 core AUs** for AU detection are `AU1`, `AU2`, `AU4`, `AU5`, `AU6`, `AU7`, `AU9`, `AU10`, `AU12`, `AU14`, `AU15`, and `AU17`.
 
 ## 1. Install
 
 ```bash
 pip install -r requirements.txt
-pip install "bitsandbytes>=0.45"
 ```
+
+For 4-bit loading, also install `bitsandbytes>=0.45`.
 
 ## 2. Model Weights & Assets
 
-The vendored MEFlowNet optical-flow front end (`third_party/MELLM-main/MELLM_pipeline/`), 68-point facial landmark aligner, and open-weight MLLM backbones use local checkpoints configured in [configs/mer_rl.yaml](configs/mer_rl.yaml) (all excluded from Git):
+Set local checkpoint paths in [configs/mer_rl.yaml](configs/mer_rl.yaml). For MEFlowNet, add the [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) checkout to `PYTHONPATH` if you do not use MELLM’s bundled copy.
 
 | Asset | Config field | Upstream Source |
 | --- | --- | --- |
@@ -109,8 +97,12 @@ The vendored MEFlowNet optical-flow front end (`third_party/MELLM-main/MELLM_pip
 
 ## 3. Run
 
+Set the dataset paths in the configuration file. Replace `01` with the held-out subject ID.
+
 ```bash
-python -m merrl.cli.main run --clip path/to/clip_frames --dataset casme3 --checkpoint runs/merrl_aligned_fold01
+python scripts/loso_launcher.py --protocol loso --dataset casme3 --output runs
+
+python -m merrl.cli.main run --clip path/to/clip_frames --dataset casme3 --checkpoint runs/folds/01/rl_aligned --sft-checkpoint runs/folds/01/sft
 
 python -m merrl.cli.main eval --predictions path/to/predictions.jsonl --output runs/eval_report.json
 
@@ -121,57 +113,24 @@ python -m merrl.cli.main demo-chain --emotion disgust
 
 ```text
 MER-RL/
-├── configs/
-│   └── mer_rl.yaml
-├── scripts/
-│   ├── build_me_ecis.py
-│   ├── sft_launcher.py
-│   ├── rpgpo_launcher.py
-│   └── loso_launcher.py
+├── configs/mer_rl.yaml
+├── scripts/             ME-ECIS construction, training, and evaluation
 ├── merrl/
-│   ├── config.py
-│   ├── schemas.py
-│   ├── pipeline.py
-│   ├── knowledge/
-│   │   ├── au_anatomy.py
-│   │   └── maumg.py
-│   ├── data/
-│   │   ├── paths.py
-│   │   ├── datasets.py
-│   │   └── me_ecis.py
-│   ├── evidence/
-│   │   ├── expert_graph.py
-│   │   ├── expert_description.py
-│   │   └── projectors.py
-│   ├── hip/
-│   │   ├── templates.py
-│   │   ├── layers.py
-│   │   └── causal_mask.py
-│   ├── training/
-│   │   ├── sft.py
-│   │   ├── rewards.py
-│   │   ├── rpgpo.py
-│   │   ├── cgpr.py
-│   │   └── protocols.py
-│   ├── llm/
-│   │   ├── registry.py
-│   │   ├── local_models.py
-│   │   └── client.py
-│   ├── eval/
-│   │   └── metrics.py
-│   └── cli/
-│       └── main.py
+│   ├── data/            Datasets, splits, and instruction records
+│   ├── evidence/        Expert-Graph and Expert-Description
+│   ├── knowledge/       AU anatomy and fold-specific MAUMG priors
+│   ├── hip/             Reasoning stages, prompts, and token masks
+│   ├── training/        SFT, reward verification, RPGPO, and CGPR
+│   ├── llm/             Model registry and backbones
+│   ├── eval/            Recognition and generation metrics
+│   └── cli/             Command-line tools
 ├── tests/
-│   └── test_mer_rl.py
-└── third_party/
-    └── MELLM-main/MELLM_pipeline/
+└── third_party/MELLM-main/MELLM_pipeline/
 ```
 
 ## Acknowledgements
 
-MER-RL builds upon open research and publicly governed benchmarks. We thank the authors and maintainers of:
-
 - **MELLM** — the MEFlowNet optical-flow front end vendored under `third_party/MELLM-main/`.
-- **[DepthAnythingV2](https://github.com/DepthAnything/Depth-Anything-V2)** — the monocular depth backbone utilized by MEFlowNet.
+- **[DepthAnythingV2](https://github.com/DepthAnything/Depth-Anything-V2)** — the depth backbone for MEFlowNet.
 - **[dlib](http://dlib.net/)** — the 68-point facial landmark detector used for FACS ROI alignment and rigid head-motion compensation.
-- The **CASME II**, **CAS(ME)³**, **DFME**, and **4DME** benchmark teams for maintaining licensed access to micro-expression research data.
+- The **CASME II**, **CAS(ME)³**, **SAMM**, **DFME**, and **4DME** benchmark teams for maintaining licensed access to micro-expression research data.

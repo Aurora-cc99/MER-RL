@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set
 
 import numpy as np
 
 from ..config import RewardConfig
 from ..knowledge.au_anatomy import canonical_au_code
 from ..knowledge.maumg import MAUMGGuide
-from ..schemas import ADJUDICATED_EMOTIONS, QTAResponse, parse_qta_response, verify_qta_format
+from ..schemas import ADJUDICATED_EMOTIONS, ALL_FINE_EMOTIONS, QTAResponse, parse_qta_response, verify_qta_format
 
 
 def _cosine_window_interp(
@@ -148,7 +148,7 @@ class VerifiableRewardEngine:
             + float(self.cfg.lambda_anc) * rec_anc
             - float(self.cfg.lambda_rival) * eta_rival
         )
-        return round(float(max(0.0, raw)), 5)
+        return max(0.0, raw)
 
     def evaluate_group(
         self,
@@ -159,13 +159,18 @@ class VerifiableRewardEngine:
         step: int = 0,
         counterfactual_max_overrides: Optional[Sequence[Optional[float]]] = None,
         eps: float = 1e-8,
+        routed_emotions: Optional[Sequence[str]] = None,
+        acceptance_gates: Optional[Sequence[int]] = None,
     ) -> GroupRewardEvaluation:
+        for values in (counterfactual_max_overrides, routed_emotions, acceptance_gates):
+            if values is not None and len(values) != len(responses):
+                raise ValueError("One verification result is required per response.")
         gt_fine = (gt_emotion or "other").strip().lower()
         gt_coarse = self.maumg.coarse_of(gt_fine)
         a_m = {canonical_au_code(a) or a for a in motion_supported_aus}
         weights = scheduled_reward_weights(step, self.cfg)
 
-        partial_list: List[Tuple[QTAResponse, SampleRewardBreakdown]] = []
+        breakdowns: List[SampleRewardBreakdown] = []
         for idx, item in enumerate(responses):
             if isinstance(item, QTAResponse):
                 qta = item
@@ -182,33 +187,38 @@ class VerifiableRewardEngine:
 
             e_hat = qta.predicted_emotion
             coarse_hat = self.maumg.coarse_of(e_hat)
-            correct_fine = bool(e_hat == gt_fine)
-            correct_coarse = bool(coarse_hat == gt_coarse)
+            valid_answer = str(qta.answer.get("emotion", "")).strip().lower() in ALL_FINE_EMOTIONS
+            correct_fine = valid_answer and e_hat == gt_fine
+            correct_coarse = valid_answer and coarse_hat == gt_coarse
 
             r_acc_fine = float(self.cfg.lambda_f) * (1.0 if correct_fine else 0.0)
             r_acc_coarse = float(self.cfg.lambda_c) * (1.0 if correct_coarse else 0.0)
-            r_acc = round(r_acc_fine + r_acc_coarse, 5)
+            r_acc = r_acc_fine + r_acc_coarse
 
             act_aus = qta.activated_aus
             r_au = self.compute_au_reward(act_aus, gt_aus, gt_fine, eps=eps)
 
             act_set = {canonical_au_code(a) or a for a in act_aus}
-            if act_set:
-                total_sal = sum(self.maumg.salience_weight(a, e_hat) for a in act_set)
-                obs_sal = sum(self.maumg.salience_weight(a, e_hat) for a in (act_set & a_m))
-                z_pm = int(obs_sal >= float(self.cfg.tau_p_to_m) * total_sal)
+            if not valid_answer:
+                z_pm = 0
+            elif act_set:
+                salience = {
+                    a: 0.1 if e_hat == "other" else self.maumg.salience_weight(a, e_hat)
+                    for a in act_set
+                }
+                total_sal = math.fsum(salience.values())
+                obs_sal = math.fsum(salience[a] for a in act_set & a_m)
+                z_pm = int(total_sal > 0 and obs_sal >= float(self.cfg.tau_p_to_m) * total_sal)
             else:
                 z_pm = int(e_hat == "other" and not a_m)
 
-            e_route = qta.routed_emotion
-            z_mc = int(bool(e_route) and (e_hat == e_route))
+            route = routed_emotions[idx] if routed_emotions is not None else qta.routed_emotion
+            z_mc = int(valid_answer and route in ADJUDICATED_EMOTIONS and e_hat == route)
 
-            delta_max = qta.delta_p_max
-            if counterfactual_max_overrides and idx < len(counterfactual_max_overrides):
-                if counterfactual_max_overrides[idx] is not None:
-                    delta_max = float(counterfactual_max_overrides[idx])
-            z_cf = int(delta_max >= float(self.cfg.tau_cfi))
-
+            measured = counterfactual_max_overrides[idx] if counterfactual_max_overrides is not None else None
+            delta_max = qta.delta_p_max if measured is None else float(measured)
+            z_cf = int(valid_answer and bool(qta.path_aus) and self.cfg.tau_cfi <= delta_max <= 1.0)
+            accepted = acceptance_gates[idx] if acceptance_gates is not None else qta.z_acc
             q_i = (z_pm + z_mc + z_cf) / 3.0
 
             bd = SampleRewardBreakdown(
@@ -217,44 +227,45 @@ class VerifiableRewardEngine:
                 r_acc_fine=r_acc_fine,
                 r_acc_coarse=r_acc_coarse,
                 r_format=r_fmt,
-                q_base=round(q_i, 5),
+                q_base=q_i,
                 z_p_to_m=z_pm,
                 z_m_to_c=z_mc,
                 z_cf=z_cf,
-                z_acc_gate=qta.z_acc,
+                z_acc_gate=int(accepted == 1 and z_mc and z_cf),
                 is_correct_fine=correct_fine,
                 is_correct_coarse=correct_coarse,
                 format_checks=fmt_checks,
             )
-            partial_list.append((qta, bd))
+            breakdowns.append(bd)
 
-        correct_qs = [bd.q_base for _, bd in partial_list if bd.is_correct_fine]
-        wrong_qs = [bd.q_base for _, bd in partial_list if not bd.is_correct_fine]
+        correct_qs = [bd.q_base for bd in breakdowns if bd.is_correct_fine]
+        wrong_qs = [bd.q_base for bd in breakdowns if not bd.is_correct_fine]
         q_bar_c = float(np.mean(correct_qs)) if correct_qs else 0.0
         q_bar_w = float(np.mean(wrong_qs)) if wrong_qs else 0.0
 
-        if len(correct_qs) > 0:
-            lambda_g = min(1.0, math.exp(q_bar_c - q_bar_w))
-        else:
+        if not correct_qs:
             lambda_g = 0.0
+        elif not wrong_qs:
+            lambda_g = 1.0
+        else:
+            lambda_g = min(1.0, math.exp(q_bar_c - q_bar_w))
 
         a_au = weights["alpha_au"] if self.cfg.enable_au_reward else 0.0
         a_acc = weights["alpha_acc"] if self.cfg.enable_acc_reward else 0.0
         a_fmt = weights["alpha_fmt"] if self.cfg.enable_fmt_reward else 0.0
         a_cau = weights["alpha_cau"] if self.cfg.enable_causal_reward else 0.0
 
-        final_breakdowns: List[SampleRewardBreakdown] = []
         totals: List[float] = []
 
-        for _, bd in partial_list:
-            bd.r_causal_calibrated = round(lambda_g * bd.q_base, 5)
+        for bd in breakdowns:
+            bd.r_causal_calibrated = lambda_g * bd.q_base
             total_r = (
                 a_au * bd.r_au
                 + a_acc * bd.r_acc
                 + a_fmt * bd.r_format
                 + a_cau * bd.r_causal_calibrated
             )
-            bd.total_reward = round(float(total_r), 5)
+            bd.total_reward = float(total_r)
 
             chi_1 = 1.0 if bd.z_p_to_m == 1 else self.gamma_leak
             chi_2 = 1.0 if bd.z_m_to_c == 1 else self.gamma_leak
@@ -278,18 +289,17 @@ class VerifiableRewardEngine:
 
             bd.stage_rewards_raw = [r_1, r_2, r_3, r_4, r_5, r_6_raw]
             bd.stage_rewards_gated = [r_1, r_2, r_3, r_4, r_5, r_6_gated]
-            final_breakdowns.append(bd)
             totals.append(bd.total_reward)
 
         arr = np.asarray(totals, dtype=np.float64)
         return GroupRewardEvaluation(
-            breakdowns=final_breakdowns,
-            lambda_group=round(lambda_g, 5),
-            q_mean_correct=round(q_bar_c, 5),
-            q_mean_wrong=round(q_bar_w, 5),
+            breakdowns=breakdowns,
+            lambda_group=lambda_g,
+            q_mean_correct=q_bar_c,
+            q_mean_wrong=q_bar_w,
             schedule_weights=weights,
-            group_mean_reward=round(float(arr.mean()), 5) if arr.size else 0.0,
-            group_std_reward=round(float(arr.std()), 5) if arr.size else 0.0,
+            group_mean_reward=float(arr.mean()) if arr.size else 0.0,
+            group_std_reward=float(arr.std()) if arr.size else 0.0,
         )
 
 

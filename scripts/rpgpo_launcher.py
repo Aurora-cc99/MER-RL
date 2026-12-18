@@ -15,12 +15,18 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from merrl.config import MERRLConfig, load_config
-from merrl.data.me_ecis import ECISRecord, load_ecis_jsonl
+from merrl.data.me_ecis import (
+    ECISRecord,
+    fit_ecis_priors,
+    load_ecis_jsonl,
+    motion_records_from_ecis,
+    alignment_split,
+)
 from merrl.evidence.expert_description import ExpertDescriptionAnalyzer
-from merrl.knowledge.au_anatomy import ALL_19_AUS, canonical_au_code
+from merrl.hip.layers import HIPReasoner
+from merrl.knowledge.au_anatomy import ALL_19_AUS
 from merrl.knowledge.maumg import MAUMGGuide
 from merrl.llm.local_models import apply_merrl_lora, load_local_backbone
-from merrl.schemas import PhaseROIMotionRecord, parse_qta_response
 from merrl.training.cgpr import CGPRTrainer, mine_cross_group_pairs
 from merrl.training.rewards import VerifiableRewardEngine
 from merrl.training.rpgpo import (
@@ -30,7 +36,7 @@ from merrl.training.rpgpo import (
     RPGPOTrainer,
 )
 from merrl.training.sft import MERRLSFTSystem
-from scripts.sft_launcher import _try_load_keyframe_au_crops
+from scripts.sft_launcher import _try_load_keyframe_au_crops, rebuild_fold_targets
 
 LOGGER = logging.getLogger("rpgpo_launcher")
 
@@ -50,54 +56,33 @@ def build_rl_prompt_sample(
     p_ids = p_ids[: max(16, cfg.sft.max_seq_length // 2)]
     prompt_tensor = torch.tensor([p_ids], dtype=torch.long, device=device)
 
-    roi_objs = [
-        PhaseROIMotionRecord(
-            phase=str(d.get("phase", "rise")),
-            roi=int(d.get("roi", 1)),
-            region_name=str(d.get("region_name", "")),
-            direction_deg=float(d.get("direction_deg", 0.0)),
-            direction_label=str(d.get("direction_label", "up")),
-            magnitude_px=float(d.get("magnitude_px", 0.0)),
-            magnitude_class=str(d.get("magnitude_class", "Micro")),
-            coherence=float(d.get("coherence", 0.0)),
-            coherence_label=str(d.get("coherence_label", "Low")),
-            below_gate=bool(d.get("below_gate", True)),
-            au_candidates=list(d.get("au_candidates", [])),
-        )
-        for d in rec.motion_records
-    ]
+    roi_objs = motion_records_from_ecis(rec, analyzer)
     flow_desc = analyzer.records_to_feature_tensor(roi_objs).unsqueeze(0).to(device)
-
-    parsed = parse_qta_response(rec.target_response)
-    act_aus = [
-        canonical_au_code(a) or a
-        for a in (rec.activated_aus or parsed.activated_aus)
-    ]
-    act_aus = [a for a in act_aus if a in ALL_19_AUS]
-    au_idx_map = {a: i for i, a in enumerate(ALL_19_AUS)}
+    evidence = HIPReasoner(cfg, analyzer.maumg).run_full(roi_objs)
 
     au_crops = _try_load_keyframe_au_crops(rec, cfg, cfg.evidence.n_keyframes, device)
     region_feats = None
     if au_crops is None:
+        if tokenizer is not None:
+            raise FileNotFoundError(f"Missing AU crops for {rec.record_id}. Check keyframe_rels and dataset_root.")
         region_feats = torch.zeros(
             (1, cfg.evidence.n_keyframes, len(ALL_19_AUS), cfg.evidence.feature_dim),
             dtype=torch.float32,
             device=device,
         )
-        for a in act_aus:
-            region_feats[0, :, au_idx_map[a], :] = 0.25
 
     return RLPromptSample(
         prompt_id=rec.record_id,
         prompt_ids=prompt_tensor,
         flow_descriptors=flow_desc,
-        motion_supported_aus=set(rec.motion_supported_aus),
-        activated_aus=set(act_aus),
+        motion_supported_aus=evidence.motion_supported_aus,
+        activated_aus=evidence.activated_aus,
+        motion_records=roi_objs,
         gt_emotion=rec.fine_label,
         gt_aus=list(rec.gt_aus),
         au_crops=au_crops,
         region_features=region_feats,
-        reference_response_text=rec.target_response,
+        reference_response_text=rec.target_response if tokenizer is None else "",
     )
 
 
@@ -139,6 +124,10 @@ def build_policy_and_reference_systems(
             "Live GPU RPGPO requires `--sft-checkpoint` pointing to the Stage-1 SFT directory."
         )
 
+    sft_lora_dir = sft_best / "lora_adapter"
+    if not sft_lora_dir.is_dir() or not (sft_best / "evidence_and_hip_heads.pt").is_file():
+        raise FileNotFoundError(f"Both the SFT adapter and evidence heads are required in {sft_best}.")
+
     loaded = load_local_backbone(
         cfg.llm.backbone,
         paths_cfg=cfg.paths,
@@ -147,15 +136,11 @@ def build_policy_and_reference_systems(
         quantization=(quantization or cfg.llm.quantization),
         device_map=cfg.llm.device_map,
     )
-    base_model = loaded.model
-    sft_lora_dir = sft_best / "lora_adapter"
-    if sft_lora_dir.is_dir():
-        from peft import PeftModel
+    from peft import PeftModel
 
-        merged_sft = PeftModel.from_pretrained(base_model, str(sft_lora_dir), is_trainable=False)
-        if hasattr(merged_sft, "merge_and_unload"):
-            base_model = merged_sft.merge_and_unload()
-            LOGGER.info("Merged Stage-1 SFT LoRA into base model to form frozen pi_{ref}.")
+    merged_sft = PeftModel.from_pretrained(loaded.model, str(sft_lora_dir), is_trainable=False)
+    base_model = merged_sft.merge_and_unload()
+    LOGGER.info("Merged SFT LoRA into the frozen reference policy.")
 
     rl_backbone = apply_merrl_lora(
         base_model,
@@ -173,9 +158,8 @@ def build_policy_and_reference_systems(
         maumg=maumg,
         backbone_model=rl_backbone,
         llm_hidden_dim=hidden_dim,
-    ).to(loaded.device)
-    if (sft_best / "evidence_and_hip_heads.pt").is_file():
-        policy_sys.load_evidence_heads(sft_best)
+    ).place_heads(loaded.device)
+    policy_sys.load_evidence_heads(sft_best)
 
     for mod in (
         policy_sys.expert_graph,
@@ -201,10 +185,14 @@ def run_rpgpo_and_cgpr(
     max_rollout_tokens: int = 512,
     seed_anchor_in_dry_run: bool = False,
 ) -> Dict[str, Any]:
+    if not records or any(
+        rec.split.lower() != "train" or rec.dataset.lower() in {"dfme_test_a", "dfme_test_b"}
+        for rec in records
+    ):
+        raise ValueError("Use training records from one fold for alignment.")
+    if cfg.rpgpo.beta_cgpr != cfg.cgpr.beta_cgpr:
+        raise ValueError("RPGPO and CGPR must share beta_cgpr.")
     analyzer = ExpertDescriptionAnalyzer(cfg.evidence, maumg)
-    prompt_pool = [
-        build_rl_prompt_sample(r, tokenizer, analyzer, cfg, device) for r in records
-    ]
     reward_engine = VerifiableRewardEngine(
         reward_cfg=cfg.reward,
         maumg=maumg,
@@ -226,13 +214,15 @@ def run_rpgpo_and_cgpr(
     )
 
     all_rollout_groups: List[GroupRolloutBatch] = []
+    evidence_cache: Dict[int, torch.Tensor] = {}
     rpgpo_history: List[Dict[str, float]] = []
 
     for step in range(cfg.rpgpo.total_steps):
         batch_groups: List[GroupRolloutBatch] = []
-        n_p = min(cfg.rpgpo.prompts_per_batch, len(prompt_pool))
+        n_p = min(cfg.rpgpo.prompts_per_batch, len(records))
         for b_i in range(n_p):
-            p_sample = prompt_pool[(step * n_p + b_i) % len(prompt_pool)]
+            rec = records[(step * n_p + b_i) % len(records)]
+            p_sample = build_rl_prompt_sample(rec, tokenizer, analyzer, cfg, device)
             grp = rollout_engine.rollout_group(
                 prompt_sample=p_sample,
                 step=step,
@@ -244,10 +234,23 @@ def run_rpgpo_and_cgpr(
 
         stats = rpgpo_trainer.step(batch_groups)
         rpgpo_history.append({"step": step, **stats})
-        all_rollout_groups.extend(batch_groups)
+        if cfg.cgpr.enabled:
+            for index, group in enumerate(batch_groups):
+                record_index = (step * n_p + index) % len(records)
+                first = group.trajectories[0]
+                if record_index not in evidence_cache:
+                    evidence_cache[record_index] = first.evidence_tokens.cpu()
+                prompt_ids = first.prompt_ids.cpu()
+                for traj in group.trajectories:
+                    traj.evidence_tokens = evidence_cache[record_index]
+                    traj.prompt_ids = prompt_ids
+                    traj.completion_ids = traj.completion_ids.cpu()
+                    traj.ref_token_logprobs = traj.ref_token_logprobs.cpu()
+                    traj.old_token_logprobs = traj.old_token_logprobs.cpu()
+            all_rollout_groups.extend(batch_groups)
 
         if (step + 1) == cfg.rpgpo.format_stabilization_steps:
-            fmt_dir = out_dir / "format_stabilized_100"
+            fmt_dir = out_dir / f"format_stabilized_{step + 1}"
             fmt_dir.mkdir(parents=True, exist_ok=True)
             if policy_sys.backbone is not None and hasattr(policy_sys.backbone, "save_pretrained"):
                 policy_sys.backbone.save_pretrained(str(fmt_dir / "lora_adapter"))
@@ -268,34 +271,40 @@ def run_rpgpo_and_cgpr(
 
     cgpr_history: List[Dict[str, float]] = []
     if cfg.cgpr.enabled:
+        del rpgpo_trainer
         pairs = mine_cross_group_pairs(
             all_rollout_groups,
             prioritize_shared_anchors=cfg.cgpr.prioritize_shared_anchors,
+            maumg=maumg,
         )
+        all_rollout_groups.clear()
+        evidence_cache.clear()
         LOGGER.info("Mined %d cross-group verified-rejected pairs for CGPR.", len(pairs))
         if pairs:
-            frozen_pos_map: Dict[str, torch.Tensor] = {}
-            frozen_neg_map: Dict[str, torch.Tensor] = {}
+            frozen = {}
             for pair in pairs:
-                frozen_pos_map[pair.pair_id] = rollout_engine.evaluate_frozen_logprobs(pair.verified)
-                frozen_neg_map[pair.pair_id] = rollout_engine.evaluate_frozen_logprobs(pair.rejected)
+                for traj in (pair.verified, pair.rejected):
+                    if id(traj) not in frozen:
+                        frozen[id(traj)] = rollout_engine.evaluate_frozen_logprobs(traj)
 
             cgpr_trainer = CGPRTrainer(
                 trainable_params=trainable_params,
-                logprob_evaluator=rollout_engine.evaluate_live_logprobs,
+                logprob_evaluator=lambda traj: rollout_engine.evaluate_live_logprobs(traj, temperature=1.0),
                 cfg=cfg.cgpr,
             )
             bsz = max(1, min(cfg.cgpr.pairs_per_batch, len(pairs)))
             for c_step in range(cfg.cgpr.total_steps):
                 batch_p = [pairs[(c_step * bsz + k) % len(pairs)] for k in range(bsz)]
-                f_pos = [frozen_pos_map[p.pair_id] for p in batch_p]
-                f_neg = [frozen_neg_map[p.pair_id] for p in batch_p]
+                f_pos = [frozen[id(p.verified)] for p in batch_p]
+                f_neg = [frozen[id(p.rejected)] for p in batch_p]
                 c_stats = cgpr_trainer.step(batch_p, f_pos, f_neg)
                 cgpr_history.append({"step": c_step, **c_stats})
 
             if policy_sys.backbone is not None and hasattr(policy_sys.backbone, "save_pretrained"):
                 policy_sys.backbone.save_pretrained(str(out_dir / "cgpr_lora_adapter"))
 
+    maumg.save(out_dir / "maumg_fold.json")
+    policy_sys.save_evidence_heads(out_dir)
     summary = {
         "rpgpo_steps": len(rpgpo_history),
         "cgpr_steps": len(cgpr_history),
@@ -345,19 +354,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.grpo_baseline:
         cfg.rpgpo.stage_wise_preference = False
 
-    records = [r for r in load_ecis_jsonl(args.ecis_jsonl) if r.split == "train"]
+    sft_dir = Path(args.sft_checkpoint) if args.sft_checkpoint else None
+    records = alignment_split(load_ecis_jsonl(args.ecis_jsonl), sft_dir)
     if not records:
         LOGGER.error("No training records found in %s", args.ecis_jsonl)
         return 1
 
-    sft_dir = Path(args.sft_checkpoint) if args.sft_checkpoint else None
     maumg_file = sft_dir / "maumg_fold.json" if sft_dir else None
+    if sft_dir and sft_dir.name == "best_sft" and not maumg_file.is_file():
+        maumg_file = sft_dir.parent / "maumg_fold.json"
     maumg = (
         MAUMGGuide.load(maumg_file, cfg.maumg)
-        if (maumg_file and maumg_file.is_file())
-        else MAUMGGuide(cfg.maumg)
+        if maumg_file and maumg_file.is_file()
+        else fit_ecis_priors(records, cfg, "alignment_train")
     )
 
+    if maumg.n_train_samples and len(records) != maumg.n_train_samples:
+        raise ValueError("Supply only records from the SFT training fold when using a legacy checkpoint")
+    records = rebuild_fold_targets(records, cfg, maumg, ExpertDescriptionAnalyzer(cfg.evidence, maumg))
     policy_sys, ref_sys, tokenizer, device = build_policy_and_reference_systems(
         cfg=cfg,
         maumg=maumg,

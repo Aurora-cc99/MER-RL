@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -31,100 +32,73 @@ HIP_LAYER_KEYS: Tuple[Tuple[str, str], ...] = (
     ("meta_cognition", "L5"),
 )
 
-QTA_JSON_SCHEMA: Dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "think": {
-            "type": "object",
-            "properties": {
-                "perception": {
-                    "type": "object",
-                    "properties": {
-                        "layer": {"const": "L1"},
-                        "motion_observations": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "magnitude_px": {"type": "number"},
-                                    "below_gate": {"type": "boolean"},
-                                },
-                            },
-                        },
-                    },
-                    "required": ["layer"],
-                },
-                "mapping": {
-                    "type": "object",
-                    "properties": {"layer": {"const": "L2"}},
-                    "required": ["layer"],
-                },
-                "causal": {
-                    "type": "object",
-                    "properties": {"layer": {"const": "L3"}},
-                    "required": ["layer"],
-                },
-                "counterfactual": {
-                    "type": "object",
-                    "properties": {"layer": {"const": "L4"}},
-                    "required": ["layer"],
-                },
-                "meta_cognition": {
-                    "type": "object",
-                    "properties": {"layer": {"const": "L5"}},
-                    "required": ["layer"],
-                },
-            },
-            "required": [
-                "perception",
-                "mapping",
-                "causal",
-                "counterfactual",
-                "meta_cognition",
-            ],
-        },
-        "answer": {
-            "type": "object",
-            "properties": {
-                "emotion": {
-                    "type": "string",
-                    "enum": [
-                        "surprise",
-                        "happiness",
-                        "disgust",
-                        "fear",
-                        "sadness",
-                        "anger",
-                        "contempt",
-                        "repression",
-                        "other",
-                    ],
-                },
-                "suppression_confidence": {
-                    "type": "number",
-                    "minimum": 0.0,
-                    "maximum": 1.0,
-                },
-                "causally_necessary_AUs": {
-                    "type": "array",
-                    "items": {"type": "integer"},
-                },
-                "confidence_final": {
-                    "type": "number",
-                    "minimum": 0.0,
-                    "maximum": 1.0,
-                },
-            },
-            "required": [
-                "emotion",
-                "suppression_confidence",
-                "causally_necessary_AUs",
-                "confidence_final",
-            ],
-        },
-    },
-    "required": ["think", "answer"],
-}
+
+def _object(**fields):
+    return {"type": "object", "properties": fields, "required": list(fields)}
+
+
+def _array(item):
+    return {"type": "array", "items": item}
+
+
+_UNIT = {"type": "number", "minimum": 0, "maximum": 1}
+_TEXT = {"type": "string"}
+_AU = {"type": "integer", "minimum": 1}
+_BIT = {"type": "integer", "minimum": 0, "maximum": 1}
+_LABEL = {"enum": list(ALL_FINE_EMOTIONS)}
+_CANDIDATE = {"enum": list(ADJUDICATED_EMOTIONS)}
+_SCORES = _object(emotion=_CANDIDATE, score=_UNIT)
+_CONFIDENCE = {"suppression_confidence": _UNIT, "confidence_final": _UNIT}
+
+QTA_JSON_SCHEMA = _object(
+    think=_object(
+        perception=_object(
+            layer={"const": "L1"},
+            motion_observations=_array(_object(
+                phase={"enum": ["rise", "fall"]},
+                roi={"type": "integer", "minimum": 1, "maximum": 29},
+                magnitude_px={"type": "number", "minimum": 0},
+                direction_deg={"type": "number", "minimum": 0, "maximum": 360},
+                coherence=_UNIT, below_gate={"type": "boolean"},
+                au_candidates=_array(_object(au=_AU, direction_fit=_TEXT)),
+            )),
+        ),
+        mapping=_object(
+            layer={"const": "L2"},
+            detected_AUs=_array(_object(au=_AU, weight=_UNIT)),
+            suppressed_AUs=_array(_object(au=_AU, reason=_TEXT)),
+            asymmetry_flag={"type": "boolean"},
+            support_preview=_array(_object(emotion=_CANDIDATE, score=_UNIT, eq3_raw=_UNIT)),
+        ),
+        causal=_object(
+            layer={"const": "L3"}, coarse_emotion={"enum": list(COARSE_EMOTIONS)},
+            fine_emotion=_CANDIDATE, support=_UNIT, route_margin=_UNIT,
+            confidence={"enum": ["CONFIDENT", "MODERATE", "AMBIGUOUS"]},
+            anchor_AUs_active=_array(_AU), contextual_AUs_active=_array(_AU),
+            scores_table=_array(_SCORES), causal_chain=_TEXT,
+        ),
+        counterfactual=_object(
+            layer={"const": "L4"},
+            hypotheses=_array(_object(
+                emotion=_CANDIDATE, ES=_UNIT, excluded_by={"type": ["string", "null"]},
+            )),
+            necessity_analysis=_array(_object(AU=_AU, e_without=_LABEL, Nec_flag=_BIT)),
+            counterfactual_analysis=_array(_object(AU=_AU, delta_a=_UNIT)),
+            verdict=_object(
+                primary_emotion=_LABEL, revised_emotion={"enum": [None, *ALL_FINE_EMOTIONS]},
+                delta_P_mean=_UNIT, delta_P_max=_UNIT, S_CoT=_UNIT, z_acc=_BIT,
+            ),
+        ),
+        meta_cognition=_object(
+            layer={"const": "L5"}, present_AUs=_array(_AU), absent_AUs=_array(_AU),
+            masking_AUs=_array(_AU), anatomical_description=_TEXT,
+            final_emotion=_LABEL, **_CONFIDENCE,
+        ),
+    ),
+    answer=_object(
+        emotion=_LABEL, causally_necessary_AUs=_array(_AU), **_CONFIDENCE,
+    ),
+)
 
 
 @dataclass
@@ -204,111 +178,59 @@ class QTAResponse:
     valid_tags: bool = False
     valid_json: bool = False
 
+    def _stage(self, key: str) -> Dict[str, Any]:
+        block = self.think.get(key)
+        return block if isinstance(block, dict) else {}
+
     @property
     def predicted_emotion(self) -> str:
-        emo = str(self.answer.get("emotion", "")).strip().lower()
-        if not emo:
-            emo = (
-                str(self.think.get("meta_cognition", {}).get("final_emotion", ""))
-                .strip()
-                .lower()
-            )
+        emo = self.answer.get("emotion") or self._stage("meta_cognition").get("final_emotion")
+        emo = str(emo).strip().lower()
         return emo if emo in ALL_FINE_EMOTIONS else "other"
 
     @property
     def necessary_aus(self) -> List[str]:
-        raw = self.answer.get("causally_necessary_AUs", [])
-        out: List[str] = []
-        if isinstance(raw, (list, tuple)):
-            for item in raw:
-                digits = "".join(ch for ch in str(item) if ch.isdigit())
-                if digits:
-                    code = f"AU{int(digits)}"
-                    if code not in out:
-                        out.append(code)
-        return out
+        return _au_codes(self.answer.get("causally_necessary_AUs"))
 
     @property
     def activated_aus(self) -> List[str]:
-        mapping = self.think.get("mapping", {})
-        out: List[str] = []
-        detected = mapping.get("detected_AUs") or mapping.get("activated") or []
-        for entry in detected:
-            if isinstance(entry, dict):
-                if entry.get("activated", True) is False:
-                    continue
-                au_val = entry.get("au")
-            else:
-                au_val = entry
-            digits = "".join(ch for ch in str(au_val) if ch.isdigit())
-            if digits:
-                code = f"AU{int(digits)}"
-                if code not in out:
-                    out.append(code)
-        if not out:
-            return self.necessary_aus
-        return out
+        mapping = self._stage("mapping")
+        rows = mapping.get("detected_AUs", mapping.get("activated"))
+        return _au_codes(rows, "au") or self.necessary_aus
 
     @property
     def path_aus(self) -> List[str]:
-        out: List[str] = []
-        cf = self.think.get("counterfactual", {})
-        if isinstance(cf, dict):
-            for item in cf.get("counterfactual_analysis", []) or []:
-                if isinstance(item, dict) and "AU" in item:
-                    digits = "".join(ch for ch in str(item["AU"]) if ch.isdigit())
-                    if digits:
-                        code = f"AU{int(digits)}"
-                        if code not in out:
-                            out.append(code)
-        if out:
-            return out
-        chain_raw = str(self.think.get("causal", {}).get("causal_chain", ""))
-        for m in re.finditer(r"\bAU\s*(\d+)", chain_raw, flags=re.IGNORECASE):
-            code = f"AU{int(m.group(1))}"
-            if code not in out:
-                out.append(code)
-        return out if out else self.necessary_aus
+        chain = self._stage("causal").get("causal_chain")
+        if isinstance(chain, str):
+            return [
+                f"AU{int(m)}" for m in re.findall(r"\bAU\s*([0-9]{1,3})\b", chain, re.I)
+            ]
+        return _au_codes(self._stage("counterfactual").get("counterfactual_analysis"), "AU")
 
     @property
     def routed_emotion(self) -> str:
-        causal = self.think.get("causal", {})
-        return str(causal.get("fine_emotion", "")).strip().lower()
+        return str(self._stage("causal").get("fine_emotion", "")).strip().lower()
 
     @property
     def delta_p_max(self) -> float:
-        cf = self.think.get("counterfactual", {})
-        verdict = cf.get("verdict", {}) if isinstance(cf, dict) else {}
-        if "delta_P_max" in verdict:
-            try:
-                return float(verdict["delta_P_max"])
-            except (TypeError, ValueError):
-                pass
-        analyses = cf.get("counterfactual_analysis", []) if isinstance(cf, dict) else []
-        vals = []
-        for item in analyses:
-            if isinstance(item, dict) and "delta_a" in item:
-                try:
-                    vals.append(float(item["delta_a"]))
-                except (TypeError, ValueError):
-                    continue
-        return max(vals) if vals else 0.0
+        cf = self._stage("counterfactual")
+        verdict = cf.get("verdict")
+        if isinstance(verdict, dict) and "delta_P_max" in verdict:
+            return _unit_score(verdict["delta_P_max"])
+        rows = cf.get("counterfactual_analysis")
+        if not isinstance(rows, list):
+            return 0.0
+        return max((_unit_score(r.get("delta_a")) for r in rows if isinstance(r, dict)), default=0.0)
 
     @property
     def z_acc(self) -> int:
-        cf = self.think.get("counterfactual", {})
-        verdict = cf.get("verdict", {}) if isinstance(cf, dict) else {}
-        try:
-            return int(verdict.get("z_acc", 0))
-        except (TypeError, ValueError):
-            return 0
+        verdict = self._stage("counterfactual").get("verdict")
+        gate = verdict.get("z_acc") if isinstance(verdict, dict) else None
+        return int(type(gate) is int and gate == 1)
 
     @property
     def anatomical_description(self) -> str:
-        mc = self.think.get("meta_cognition", {})
-        if isinstance(mc, dict):
-            return str(mc.get("anatomical_description", ""))
-        return ""
+        return str(self._stage("meta_cognition").get("anatomical_description", ""))
 
     def serialize(self) -> str:
         think_json = json.dumps(self.think, ensure_ascii=False, separators=(",", ":"))
@@ -316,64 +238,103 @@ class QTAResponse:
         return f"{THINK_OPEN}{think_json}{THINK_CLOSE}\n{ANSWER_OPEN}{answer_json}{ANSWER_CLOSE}"
 
 
-_THINK_RE = re.compile(r"<think>\s*(.*?)\s*</think>", re.DOTALL | re.IGNORECASE)
-_ANSWER_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.DOTALL | re.IGNORECASE)
+def _au_codes(rows, key=None):
+    if not isinstance(rows, (list, tuple)):
+        return []
+    codes = []
+    for entry in rows:
+        val = entry.get(key) if key and isinstance(entry, dict) else entry
+        if type(val) is int and 0 < val < 1000:
+            code = f"AU{val}"
+            if code not in codes:
+                codes.append(code)
+    return codes
+
+
+def _unit_score(value):
+    return float(value) if type(value) in (int, float) and 0 <= value <= 1 else 0.0
+
+
+_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+_ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
+
+
+def _strict_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return obj
+
+
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("Nonfinite number")
+    return value
+
+
+def _parse_block(matches):
+    if len(matches) != 1:
+        return None
+    try:
+        value = json.loads(
+            matches[0].group(1), object_pairs_hook=_strict_object,
+            parse_float=_finite_float, parse_constant=_finite_float,
+        )
+    except (ValueError, RecursionError, OverflowError):
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def parse_qta_response(raw_text: str) -> QTAResponse:
-    text = raw_text or ""
-    think_matches = list(_THINK_RE.finditer(text))
-    answer_matches = list(_ANSWER_RE.finditer(text))
-
+    text = (raw_text or "").strip()
+    thoughts = list(_THINK_RE.finditer(text))
+    answers = list(_ANSWER_RE.finditer(text))
     valid_tags = (
-        len(think_matches) >= 1
-        and len(answer_matches) == 1
-        and text.count("<think>") == text.count("</think>")
-        and text.count("<answer>") == text.count("</answer>")
+        len(thoughts) == len(answers) == 1
+        and all(text.count(tag) == 1 for tag in (THINK_OPEN, THINK_CLOSE, ANSWER_OPEN, ANSWER_CLOSE))
+        and thoughts[0].start() == 0 and answers[0].end() == len(text)
+        and thoughts[0].end() <= answers[0].start()
+        and not text[thoughts[0].end():answers[0].start()].strip()
     )
-
-    think_obj: Dict[str, Any] = {}
-    answer_obj: Dict[str, Any] = {}
-    think_ok = False
-    answer_ok = False
-
-    if len(think_matches) == 1:
-        try:
-            parsed = json.loads(think_matches[0].group(1))
-            if isinstance(parsed, dict):
-                think_obj = parsed
-                think_ok = True
-        except Exception:
-            think_ok = False
-    elif len(think_matches) > 1:
-        merged_ok = True
-        for m in think_matches:
-            try:
-                part = json.loads(m.group(1))
-                if isinstance(part, dict):
-                    think_obj.update(part)
-                else:
-                    merged_ok = False
-            except Exception:
-                merged_ok = False
-        think_ok = merged_ok and bool(think_obj)
-
-    if len(answer_matches) >= 1:
-        try:
-            parsed_ans = json.loads(answer_matches[-1].group(1))
-            if isinstance(parsed_ans, dict):
-                answer_obj = parsed_ans
-                answer_ok = True
-        except Exception:
-            answer_ok = False
-
+    think = _parse_block(thoughts)
+    answer = _parse_block(answers)
     return QTAResponse(
-        think=think_obj,
-        answer=answer_obj,
-        raw_text=text,
-        valid_tags=valid_tags,
-        valid_json=(think_ok and answer_ok),
+        think=think or {}, answer=answer or {}, raw_text=raw_text,
+        valid_tags=valid_tags, valid_json=think is not None and answer is not None,
     )
+
+
+def _check_fields(value, schema):
+    kind = schema.get("type")
+    if kind == "object":
+        if not isinstance(value, dict):
+            return False, False
+        complete = True
+        valid = True
+        for name in schema["required"]:
+            if name not in value:
+                complete = False
+                continue
+            has_fields, in_range = _check_fields(value[name], schema["properties"][name])
+            complete &= has_fields
+            valid &= in_range
+        return complete, valid
+    if kind == "array":
+        if not isinstance(value, list):
+            return False, False
+        checks = [_check_fields(item, schema["items"]) for item in value]
+        return all(c for c, _ in checks), all(v for _, v in checks)
+    if kind in ("number", "integer"):
+        numeric = type(value) is int or (kind == "number" and type(value) is float)
+        return True, numeric and schema.get("minimum", -math.inf) <= value <= schema.get("maximum", math.inf)
+    if "const" in schema:
+        return value == schema["const"], True
+    if "enum" in schema:
+        return True, value in schema["enum"]
+    if kind == "boolean":
+        return isinstance(value, bool), True
+    return isinstance(value, str) or (value is None and "null" in kind), True
 
 
 def verify_qta_format(
@@ -382,82 +343,20 @@ def verify_qta_format(
     max_chars: int = 8192,
 ) -> Tuple[float, Dict[str, int]]:
     parsed = parse_qta_response(raw_text)
-    text = (raw_text or "").strip()
-
-    think_end = text.rfind("</think>")
-    ans_start = text.find("<answer>")
-    b_tag_closure = int(
-        parsed.valid_tags and think_end != -1 and ans_start != -1 and think_end < ans_start
+    complete, in_range = _check_fields(
+        {"think": parsed.think, "answer": parsed.answer}, QTA_JSON_SCHEMA,
     )
-
-    b_json_valid = int(parsed.valid_json)
-
-    layers_complete = True
-    for key, expected_tag in HIP_LAYER_KEYS:
-        sub = parsed.think.get(key)
-        if not isinstance(sub, dict) or sub.get("layer") != expected_tag:
-            layers_complete = False
-            break
-    ans_req = (
-        "emotion",
-        "suppression_confidence",
-        "causally_necessary_AUs",
-        "confidence_final",
-    )
-    if not all(k in parsed.answer for k in ans_req):
-        layers_complete = False
-    if parsed.answer.get("emotion") not in ALL_FINE_EMOTIONS:
-        layers_complete = False
-    if not isinstance(parsed.answer.get("causally_necessary_AUs"), list):
-        layers_complete = False
-    b_layer_complete = int(parsed.valid_json and layers_complete)
-
-    if b_json_valid and b_layer_complete:
-        try:
-            import jsonschema
-
-            jsonschema.validate(
-                instance={"think": parsed.think, "answer": parsed.answer},
-                schema=QTA_JSON_SCHEMA,
-            )
-        except ImportError:
-            pass
-        except Exception:
-            b_json_valid = 0
-
-    b_num_range = 0
-    if parsed.valid_json:
-        try:
-            sc = float(parsed.answer["suppression_confidence"])
-            cf = float(parsed.answer["confidence_final"])
-            aus_ok = all(
-                isinstance(x, int) and not isinstance(x, bool)
-                for x in parsed.answer.get("causally_necessary_AUs", [])
-            )
-            range_ok = (0.0 <= sc <= 1.0) and (0.0 <= cf <= 1.0) and aus_ok
-            obs = parsed.think.get("perception", {}).get("motion_observations", [])
-            if isinstance(obs, list):
-                for item in obs:
-                    if isinstance(item, dict):
-                        if "magnitude_px" in item and float(item["magnitude_px"]) < 0.0:
-                            range_ok = False
-                        if "coherence" in item and not (0.0 <= float(item["coherence"]) <= 1.0):
-                            range_ok = False
-            b_num_range = int(range_ok)
-        except (KeyError, TypeError, ValueError):
-            b_num_range = 0
-
-    b_length = int(min_chars <= len(text) <= max_chars)
-
+    in_range &= all(name in parsed.answer for name in _CONFIDENCE)
+    order = [key for key in parsed.think if key in QTA_JSON_SCHEMA["properties"]["think"]["properties"]]
+    complete &= order == [key for key, _ in HIP_LAYER_KEYS]
     checks = {
-        "b1_json_validity": b_json_valid,
-        "b2_layer_completeness": b_layer_complete,
-        "b3_numerical_range": b_num_range,
-        "b4_tag_closure": b_tag_closure,
-        "b5_length_compliance": b_length,
+        "b1_json_validity": int(parsed.valid_json),
+        "b2_layer_completeness": int(parsed.valid_json and complete),
+        "b3_numerical_range": int(parsed.valid_json and in_range),
+        "b4_tag_closure": int(parsed.valid_tags),
+        "b5_length_compliance": int(min_chars <= len((raw_text or "").strip()) <= max_chars),
     }
-    r_format = sum(checks.values()) / 5.0
-    return round(float(r_format), 5), checks
+    return sum(checks.values()) / 5.0, checks
 
 
 def locate_response_layer_char_spans(raw_text: str) -> Dict[int, Tuple[int, int]]:

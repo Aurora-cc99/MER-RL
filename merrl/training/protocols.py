@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from ..config import MERRLConfig
-from ..data.datasets import normalize_emotion_for_protocol
+from ..data.datasets import BENCHMARK_TAXONOMIES, normalize_emotion_for_protocol
+from ..data.me_ecis import fit_motion_priors
 from ..knowledge.maumg import MAUMGGuide
 from ..schemas import MESample, PhaseROIMotionRecord, QTAResponse
 
@@ -54,7 +55,10 @@ class ProtocolRunner:
         self,
         train_samples: Sequence[MESample],
         fold_name: str,
+        motions: Optional[Sequence[Sequence[PhaseROIMotionRecord]]] = None,
     ) -> MAUMGGuide:
+        if motions is not None:
+            return fit_motion_priors(train_samples, motions, self.config, fold_name)
         return MAUMGGuide.fit_from_fold(
             train_samples=train_samples,
             config=self.config.maumg,
@@ -82,14 +86,16 @@ class ProtocolRunner:
         )
         ref_reasoner = HIPReasoner(self.config, maumg)
 
+        allowed = BENCHMARK_TAXONOMIES.get(benchmark, {}).get(task_classes)
         for sample in test_samples:
-            pred_qta = predict_fn(sample, maumg)
-            pred_fine = pred_qta.predicted_emotion
-            pred_coarse = maumg.coarse_of(pred_fine)
-
             true_fine = normalize_emotion_for_protocol(
                 sample.fine_label, sample.coarse_label, benchmark, task_classes
             )
+            if allowed and true_fine not in allowed:
+                continue
+            pred_qta = predict_fn(sample, maumg)
+            pred_fine = pred_qta.predicted_emotion
+            pred_coarse = maumg.coarse_of(pred_fine)
             mapped_pred = normalize_emotion_for_protocol(
                 pred_fine, pred_coarse, benchmark, task_classes
             )
@@ -118,6 +124,7 @@ class ProtocolRunner:
                     f"Micro-expression {sample.fine_label} supported by {', '.join(sample.aus) or 'subtle facial motion'}."
                 )
 
+        summary.n_test = len(summary.y_true_fine)
         return summary
 
     @staticmethod

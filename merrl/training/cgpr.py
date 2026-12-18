@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -8,18 +9,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..config import CGPRConfig
+from ..knowledge.maumg import MAUMGGuide
 from .rpgpo import GroupRolloutBatch, RolloutTrajectory
-
-SHARED_ANCHOR_CLUSTERS = (
-    frozenset({"disgust", "anger", "fear"}),
-    frozenset({"happiness", "contempt"}),
-    frozenset({"sadness", "repression"}),
-)
-
-
-def _in_shared_anchor_cluster(emotion: str) -> bool:
-    emo = (emotion or "").strip().lower()
-    return any(emo in cluster for cluster in SHARED_ANCHOR_CLUSTERS)
 
 
 @dataclass
@@ -36,67 +27,60 @@ def mine_cross_group_pairs(
     groups: Sequence[GroupRolloutBatch],
     prioritize_shared_anchors: bool = True,
     max_pairs: int = 4096,
+    maumg: Optional[MAUMGGuide] = None,
 ) -> List[CGPRPair]:
-    verified_pool: List[Tuple[str, RolloutTrajectory]] = []
-    rejected_pool: List[Tuple[str, RolloutTrajectory]] = []
-
-    for grp in groups:
-        for traj in grp.trajectories:
+    if max_pairs <= 0:
+        return []
+    guide = maumg or MAUMGGuide()
+    verified = []
+    rejected = defaultdict(deque)
+    anchors = {}
+    for group_id, group in enumerate(groups):
+        for traj in group.trajectories:
+            emotion = traj.gt_emotion
+            if emotion not in anchors:
+                anchors[emotion] = guide.anchor_aus(emotion)
             bd = traj.reward
-            is_verified = (
-                bd.is_correct_fine
-                and (bd.z_acc_gate == 1 or (bd.z_p_to_m == 1 and bd.z_m_to_c == 1 and bd.z_cf == 1))
-                and bd.r_format >= 0.8
-            )
-            if is_verified:
-                verified_pool.append((grp.prompt_id, traj))
-            elif (not bd.is_correct_fine) or (bd.z_acc_gate == 0 and bd.q_base < 1.0):
-                rejected_pool.append((grp.prompt_id, traj))
+            passes = bd.z_acc_gate == 1 or bd.q_base == 1.0
+            if bd.is_correct_fine and passes and bd.r_format >= 0.8:
+                verified.append((group_id, traj))
+            elif not bd.is_correct_fine or not passes:
+                rejected[(emotion, bd.q_base)].append((group_id, traj))
 
-    pairs: List[CGPRPair] = []
-    if not verified_pool or not rejected_pool:
-        return pairs
+    pairs = []
+    for group_id, pos in verified:
+        target = pos.gt_emotion
 
-    for v_idx, (v_group_id, y_pos) in enumerate(verified_pool):
-        candidates = [
-            (r_group_id, y_neg)
-            for r_group_id, y_neg in rejected_pool
-            if r_group_id != v_group_id
-        ]
-        if not candidates:
-            candidates = list(rejected_pool)
+        def rank(key):
+            emotion, coherence = key
+            shared = bool(anchors[target] & anchors[emotion])
+            return (bool(target) and target == emotion, prioritize_shared_anchors and shared, -coherence)
 
-        def _rank_key(entry: Tuple[str, RolloutTrajectory]) -> Tuple[int, int, float]:
-            _, neg = entry
-            same_emo = int(neg.gt_emotion == y_pos.gt_emotion and bool(y_pos.gt_emotion))
-            same_cluster = int(
-                any(
-                    y_pos.gt_emotion in c and neg.gt_emotion in c
-                    for c in SHARED_ANCHOR_CLUSTERS
-                )
-            )
-            dq = y_pos.reward.q_base - neg.reward.q_base
-            return (-same_emo, -same_cluster, -dq)
-
-        candidates.sort(key=_rank_key)
-        _, best_neg = candidates[v_idx % min(len(candidates), 4)]
-        delta_q = max(0.0, float(y_pos.reward.q_base - best_neg.reward.q_base))
-        is_shared = _in_shared_anchor_cluster(y_pos.gt_emotion)
-        pairs.append(
-            CGPRPair(
-                pair_id=f"cgpr_{v_idx:05d}",
-                verified=y_pos,
-                rejected=best_neg,
-                delta_q=round(delta_q, 5),
-                shared_anchor_priority=is_shared,
-            )
-        )
-        if len(pairs) >= max_pairs:
+        for key in sorted(rejected, key=rank, reverse=True):
+            pool = rejected[key]
+            for _ in range(len(pool)):
+                other_id, neg = pool[0]
+                pool.rotate(-1)
+                if other_id != group_id:
+                    break
+            else:
+                continue
+            pairs.append(CGPRPair(
+                pair_id=f"cgpr_{len(pairs):05d}",
+                verified=pos,
+                rejected=neg,
+                delta_q=max(0.0, pos.reward.q_base - neg.reward.q_base),
+                shared_anchor_priority=bool(anchors[target] & anchors[neg.gt_emotion]),
+            ))
             break
 
     if prioritize_shared_anchors:
-        pairs.sort(key=lambda p: (not p.shared_anchor_priority, -p.delta_q))
-    return pairs
+        pairs.sort(key=lambda p: (
+            p.verified.gt_emotion != p.rejected.gt_emotion,
+            not p.shared_anchor_priority,
+            -p.delta_q,
+        ))
+    return pairs[:max_pairs]
 
 
 def compute_cgpr_loss(
@@ -111,6 +95,10 @@ def compute_cgpr_loss(
     if not pos_cur_logprobs:
         raise ValueError("Empty pair batch passed to compute_cgpr_loss.")
 
+    if any(len(xs) != len(pos_cur_logprobs) for xs in (
+        pos_frozen_rpgpo_logprobs, neg_cur_logprobs, neg_frozen_rpgpo_logprobs, delta_qs
+    )):
+        raise ValueError("CGPR requires one frozen response per live response and one gap per pair.")
     device = pos_cur_logprobs[0].device
     pair_losses: List[torch.Tensor] = []
     margins: List[float] = []
@@ -122,9 +110,12 @@ def compute_cgpr_loss(
         neg_frozen_rpgpo_logprobs,
         delta_qs,
     ):
-        rho_pos = (pos_cur.float() - pos_ref.to(device=device, dtype=torch.float32)).mean()
-        rho_neg = (neg_cur.float() - neg_ref.to(device=device, dtype=torch.float32)).mean()
-        logit = float(ccfg.beta_pref) * (rho_pos - rho_neg)
+        for cur, ref in ((pos_cur, pos_ref), (neg_cur, neg_ref)):
+            if cur.ndim != 1 or not cur.numel() or cur.shape != ref.shape:
+                raise ValueError("CGPR log probabilities must match each response token by token.")
+        rho_pos = (pos_cur.float() - pos_ref.detach().to(device=device, dtype=torch.float32)).mean()
+        rho_neg = (neg_cur.float() - neg_ref.detach().to(device=device, dtype=torch.float32)).mean()
+        logit = float(ccfg.beta_cgpr) * (rho_pos - rho_neg)
         weight = 1.0 + float(ccfg.gamma_m) * max(0.0, float(dq))
         loss_i = -weight * F.logsigmoid(logit)
         pair_losses.append(loss_i)
@@ -133,7 +124,7 @@ def compute_cgpr_loss(
     loss = torch.stack(pair_losses).mean()
     acc = sum(1 for m in margins if m > 0.0) / float(len(margins))
     stats = {
-        "loss_pref": float(loss.detach().item()),
+        "loss_cgpr": float(loss.detach().item()),
         "mean_log_ratio_margin": round(sum(margins) / len(margins), 5),
         "preference_accuracy": round(acc, 4),
     }
@@ -161,27 +152,26 @@ class CGPRTrainer:
         frozen_pos_lps: Sequence[torch.Tensor],
         frozen_neg_lps: Sequence[torch.Tensor],
     ) -> Dict[str, float]:
+        n = len(batch_pairs)
+        if not n or len(frozen_pos_lps) != n or len(frozen_neg_lps) != n:
+            raise ValueError("Each pair requires two frozen responses.")
         self.optimizer.zero_grad()
-        pos_cur = [self.logprob_evaluator(p.verified) for p in batch_pairs]
-        neg_cur = [self.logprob_evaluator(p.rejected) for p in batch_pairs]
-        dqs = [p.delta_q for p in batch_pairs]
-
-        loss, stats = compute_cgpr_loss(
-            pos_cur_logprobs=pos_cur,
-            pos_frozen_rpgpo_logprobs=frozen_pos_lps,
-            neg_cur_logprobs=neg_cur,
-            neg_frozen_rpgpo_logprobs=frozen_neg_lps,
-            delta_qs=dqs,
-            cfg=self.cfg,
-        )
-        loss.backward()
+        totals = defaultdict(float)
+        for pair, frozen_pos, frozen_neg in zip(batch_pairs, frozen_pos_lps, frozen_neg_lps):
+            loss, stats = compute_cgpr_loss(
+                [self.logprob_evaluator(pair.verified)], [frozen_pos],
+                [self.logprob_evaluator(pair.rejected)], [frozen_neg],
+                [pair.delta_q], self.cfg,
+            )
+            (loss / n).backward()
+            for key, value in stats.items():
+                totals[key] += value / n
         torch.nn.utils.clip_grad_norm_(self.params, max_norm=self.cfg.grad_clip)
         self.optimizer.step()
-        return stats
+        return dict(totals)
 
 
 __all__ = [
-    "SHARED_ANCHOR_CLUSTERS",
     "CGPRPair",
     "mine_cross_group_pairs",
     "compute_cgpr_loss",

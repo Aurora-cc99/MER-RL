@@ -5,11 +5,22 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ..knowledge.au_anatomy import ALL_19_AUS, CORE_12_AUS, canonical_au_code
+from ..knowledge.au_anatomy import CORE_12_AUS, canonical_au_code
+
+
+def _check_pair_counts(actual: Sequence[Any], predicted: Sequence[Any]) -> None:
+    if len(actual) != len(predicted):
+        raise ValueError(f"Expected {len(actual)} predictions, got {len(predicted)}.")
+
+
+def _macro_f1(scores: Dict[str, float]) -> Tuple[float, Dict[str, float]]:
+    mean = math.fsum(scores.values()) / len(scores) if scores else 0.0
+    return round(mean, 4), {label: round(score, 4) for label, score in scores.items()}
 
 
 def accuracy_score(y_true: Sequence[str], y_pred: Sequence[str]) -> float:
-    if not y_true:
+    _check_pair_counts(y_true, y_pred)
+    if not len(y_true):
         return 0.0
     hits = sum(1 for t, p in zip(y_true, y_pred) if t == p)
     return round(float(hits) / float(len(y_true)), 4)
@@ -21,12 +32,12 @@ def unweighted_average_recall(
     labels: Optional[Sequence[str]] = None,
     eps: float = 1e-12,
 ) -> float:
-    classes = list(labels) if labels is not None else sorted({t for t in y_true})
-    supported = [c for c in classes if any(t == c for t in y_true)]
-    if not supported:
+    _check_pair_counts(y_true, y_pred)
+    classes = list(labels) if labels is not None else sorted(set(y_true))
+    if not classes:
         return 0.0
     recalls: List[float] = []
-    for cls in supported:
+    for cls in classes:
         n_k = sum(1 for t in y_true if t == cls)
         tp_k = sum(1 for t, p in zip(y_true, y_pred) if t == cls and p == cls)
         recalls.append(float(tp_k) / (float(n_k) + eps))
@@ -38,19 +49,18 @@ def unweighted_f1(
     y_pred: Sequence[str],
     labels: Optional[Sequence[str]] = None,
 ) -> Tuple[float, Dict[str, float]]:
-    classes = list(labels) if labels is not None else sorted({t for t in y_true})
-    supported = [c for c in classes if any(t == c for t in y_true)]
-    if not supported:
+    _check_pair_counts(y_true, y_pred)
+    classes = list(labels) if labels is not None else sorted(set(y_true))
+    if not classes:
         return 0.0, {}
     per_class: Dict[str, float] = {}
-    for cls in supported:
+    for cls in classes:
         tp = sum(1 for t, p in zip(y_true, y_pred) if t == cls and p == cls)
         fp = sum(1 for t, p in zip(y_true, y_pred) if t != cls and p == cls)
         fn = sum(1 for t, p in zip(y_true, y_pred) if t == cls and p != cls)
         denom = 2 * tp + fp + fn
-        per_class[cls] = round(2.0 * tp / float(denom), 4) if denom > 0 else 0.0
-    uf1 = round(float(np.mean(list(per_class.values()))), 4)
-    return uf1, per_class
+        per_class[cls] = 2.0 * tp / denom if denom else 0.0
+    return _macro_f1(per_class)
 
 
 def core_12_au_uf1(
@@ -58,6 +68,7 @@ def core_12_au_uf1(
     au_pred: Sequence[Sequence[str]],
     core_aus: Sequence[str] = CORE_12_AUS,
 ) -> Tuple[float, Dict[str, float]]:
+    _check_pair_counts(au_true, au_pred)
     norm_true = [
         {canonical_au_code(a) for a in seq if canonical_au_code(a)} for seq in au_true
     ]
@@ -70,9 +81,8 @@ def core_12_au_uf1(
         fp = sum(1 for t, p in zip(norm_true, norm_pred) if au not in t and au in p)
         fn = sum(1 for t, p in zip(norm_true, norm_pred) if au in t and au not in p)
         denom = 2 * tp + fp + fn
-        per_au[au] = round(2.0 * tp / float(denom), 4) if denom > 0 else 0.0
-    avg_uf1 = round(float(np.mean(list(per_au.values()))), 4) if per_au else 0.0
-    return avg_uf1, per_au
+        per_au[au] = 2.0 * tp / denom if denom else 0.0
+    return _macro_f1(per_au)
 
 
 def _ngram_counts(tokens: Sequence[str], n: int) -> Dict[Tuple[str, ...], int]:
@@ -102,7 +112,11 @@ def bleu_score(
         r_grams = _ngram_counts(ref_toks, n)
         total_c = sum(c_grams.values())
         clipped = sum(min(cnt, r_grams.get(g, 0)) for g, cnt in c_grams.items())
-        p_n = max(clipped, 1e-9) / max(1, total_c)
+        if w == 0:
+            continue
+        if not clipped:
+            return 0.0
+        p_n = clipped / total_c
         log_sum += float(w) * math.log(p_n)
 
     l_can = float(len(cand_toks))
@@ -165,6 +179,7 @@ def emotion_conditioned_au_correlations(
     activated_au_sets: Sequence[Sequence[str]],
     au_vocab: Sequence[str] = CORE_12_AUS,
 ) -> Dict[str, np.ndarray]:
+    _check_pair_counts(emotions, activated_au_sets)
     k = len(au_vocab)
     idx_map = {au: i for i, au in enumerate(au_vocab)}
     by_emo: Dict[str, List[np.ndarray]] = {}
@@ -200,13 +215,16 @@ def evaluate_full_merrl_suite(
     y_true_coarse: Sequence[str] = (),
     y_pred_coarse: Sequence[str] = (),
 ) -> Dict[str, Any]:
+    _check_pair_counts(au_true, au_pred)
+    _check_pair_counts(reference_texts, candidate_texts)
+    _check_pair_counts(y_true_coarse, y_pred_coarse)
     acc = accuracy_score(y_true, y_pred)
     uar = unweighted_average_recall(y_true, y_pred)
     uf1, per_class_f1 = unweighted_f1(y_true, y_pred)
 
-    au_avg, au_per_cat = core_12_au_uf1(au_true, au_pred) if au_true else (0.0, {})
+    au_avg, au_per_cat = core_12_au_uf1(au_true, au_pred) if len(au_true) else (0.0, {})
 
-    if candidate_texts and reference_texts:
+    if len(candidate_texts):
         bleus = [bleu_score(c, r) for c, r in zip(candidate_texts, reference_texts)]
         r1s = [rouge_1_recall(c, r) for c, r in zip(candidate_texts, reference_texts)]
         rls = [rouge_l_f1(c, r) for c, r in zip(candidate_texts, reference_texts)]
@@ -216,7 +234,7 @@ def evaluate_full_merrl_suite(
     else:
         mean_bleu, mean_r1, mean_rl = 0.0, 0.0, 0.0
 
-    if y_true_coarse and y_pred_coarse:
+    if len(y_true_coarse):
         coarse_uf1, _ = unweighted_f1(y_true_coarse, y_pred_coarse)
         coarse_uar = unweighted_average_recall(y_true_coarse, y_pred_coarse)
         coarse_acc = accuracy_score(y_true_coarse, y_pred_coarse)

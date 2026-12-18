@@ -3,9 +3,9 @@ from __future__ import annotations
 import csv
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -115,24 +115,33 @@ def canonicalize_emotion(raw: str) -> Tuple[str, str]:
     return fine, coarse
 
 
+def _benchmark_name(source: str) -> str:
+    name = source.strip().lower()
+    return "dfme" if name.startswith("dfme_") else name
+
+
 def normalize_emotion_for_protocol(
     fine_label: str,
     coarse_label: str,
     benchmark: str,
     task_classes: str = "3class",
 ) -> str:
+    benchmark = _benchmark_name(benchmark)
+    task_classes = task_classes.strip().lower()
+    fine = (fine_label or "").strip().lower()
+    fine = _LABEL_SYNONYMS.get(fine, fine)
     if task_classes == "3class":
+        coarse_label = (coarse_label or "").strip().lower()
         if coarse_label in COARSE_EMOTIONS:
             return coarse_label
-        return EMOTION_COARSE_MAP.get(fine_label, "negative")
+        return EMOTION_COARSE_MAP.get(fine, "negative")
 
     allowed = BENCHMARK_TAXONOMIES.get(benchmark, {}).get(task_classes, ALL_FINE_EMOTIONS)
-    fine = (fine_label or "").strip().lower()
     if fine in allowed:
         return fine
     if "negative" in allowed and EMOTION_COARSE_MAP.get(fine) == "negative":
         return "negative"
-    return "other" if "other" in allowed else allowed[-1]
+    return "other"
 
 
 def parse_au_annotation(raw: object) -> List[str]:
@@ -153,6 +162,8 @@ def parse_au_annotation(raw: object) -> List[str]:
         elif token.endswith(("L", "R")) and any(ch.isdigit() for ch in token[:-1]):
             side = token[-1]
             token = token[:-1]
+        if token.endswith(".0"):
+            token = token[:-2]
         digits = "".join(ch for ch in token if ch.isdigit())
         if not digits:
             continue
@@ -224,11 +235,24 @@ def _read_tabular_rows(label_file: Path) -> List[Dict[str, Any]]:
         with label_file.open("r", encoding="utf-8-sig", newline="") as fh:
             return list(csv.DictReader(fh, delimiter=delim))
     if suffix in (".xlsx", ".xls"):
-        import openpyxl
+        if suffix == ".xls":
+            import xlrd
 
-        wb = openpyxl.load_workbook(label_file, read_only=True, data_only=True)
-        ws = wb.active
-        all_rows = list(ws.iter_rows(values_only=True))
+            with xlrd.open_workbook(str(label_file), on_demand=True) as wb:
+                sheet = wb.sheet_by_index(0)
+                all_rows = [
+                    [int(v) if isinstance(v, float) and v.is_integer() else v
+                     for v in sheet.row_values(i)]
+                    for i in range(sheet.nrows)
+                ]
+        else:
+            import openpyxl
+
+            wb = openpyxl.load_workbook(label_file, read_only=True, data_only=True)
+            try:
+                all_rows = list(wb.active.iter_rows(values_only=True))
+            finally:
+                wb.close()
         if not all_rows:
             return []
         header_markers = {"subject", "filename", "onset", "onset frame", "onsetframe", "clip", "video"}
@@ -301,6 +325,7 @@ def load_benchmark(
     seven_class_only: bool = False,
     exclude_composite_4dme: bool = True,
 ) -> DatasetBundle:
+    source = source.strip().lower()
     label_file = resolve_dataset_label_file(source, paths_cfg)
     if not label_file.is_file():
         raise DatasetPathError(f"Annotation file does not exist: {label_file}")
@@ -312,7 +337,7 @@ def load_benchmark(
 
     for idx, row in enumerate(rows):
         subject = str(
-            _pick_field(row, ("subject", "Subject", "sub", "Participant", "SubjectID"), f"sub{idx:03d}")
+            _pick_field(row, ("subject", "sub", "Participant", "SubjectID", "Subject ID", "subject_id"))
         ).strip()
         clip = str(
             _pick_field(row, ("filename", "Filename", "clip", "Video", "ClipName", "Emotion_Clip"), f"clip_{idx:04d}")
@@ -353,7 +378,11 @@ def load_benchmark(
         kf_rels = [f"{rel_dir}/{format_frame_filename(source, k)}" for k in kf_indices]
 
         sample_id = str(_pick_field(row, ("sample_id", "id"), f"{source}_{subject}_{clip}_{idx:04d}"))
-        split = "test" if "test" in source else "train"
+        split = str(_pick_field(row, ("split", "partition"), "train")).strip().lower()
+        if source.startswith("dfme_test") or split.startswith("test"):
+            split = "test"
+        elif split == "training":
+            split = "train"
         samples.append(
             MESample(
                 sample_id=sample_id,
@@ -382,11 +411,27 @@ def load_benchmark(
     )
 
 
+def _training_samples(bundle: DatasetBundle) -> List[MESample]:
+    if bundle.source.lower().startswith("dfme_test"):
+        return []
+    return [
+        s for s in bundle.samples
+        if s.split == "train" and not s.dataset.lower().startswith("dfme_test")
+    ]
+
+
+def _test_samples(samples: Sequence[MESample]) -> List[MESample]:
+    return [replace(s, split="test") for s in samples]
+
+
 def loso_splits(bundle: DatasetBundle) -> List[Tuple[str, List[MESample], List[MESample]]]:
+    if any(not s.subject.strip() for s in bundle.samples):
+        raise ValueError("LOSO requires a subject ID for every clip.")
+    eligible = _training_samples(bundle)
     folds: List[Tuple[str, List[MESample], List[MESample]]] = []
     for subj in bundle.subjects():
-        test_fold = [s for s in bundle.samples if s.subject == subj]
-        train_fold = [s for s in bundle.samples if s.subject != subj]
+        test_fold = _test_samples(bundle.by_subject(subj))
+        train_fold = [s for s in eligible if s.subject != subj]
         if train_fold and test_fold:
             folds.append((subj, train_fold, test_fold))
     return folds
@@ -395,25 +440,24 @@ def loso_splits(bundle: DatasetBundle) -> List[Tuple[str, List[MESample], List[M
 def lodo_splits(
     bundles: Sequence[DatasetBundle],
 ) -> List[Tuple[str, List[MESample], List[MESample]]]:
-    if len(bundles) < 2:
-        raise ValueError("LODO requires at least two DatasetBundles.")
-    folds: List[Tuple[str, List[MESample], List[MESample]]] = []
-    for held in bundles:
-        test_fold = list(held.samples)
-        train_fold = [s for b in bundles if b.source != held.source for s in b.samples]
-        folds.append((held.source, train_fold, test_fold))
-    return folds
+    if len({_benchmark_name(b.source) for b in bundles}) < 2:
+        raise ValueError("LODO requires at least two distinct datasets.")
+    return [unseen_dataset_split(bundles, held) for held in bundles]
 
 
 def unseen_dataset_split(
     train_bundles: Sequence[DatasetBundle],
     target_bundle: DatasetBundle,
 ) -> Tuple[str, List[MESample], List[MESample]]:
-    target_name = target_bundle.source
+    target = _benchmark_name(target_bundle.source)
     train_samples = [
-        s for b in train_bundles if b.source != target_name for s in b.samples
+        sample
+        for bundle in train_bundles
+        if _benchmark_name(bundle.source) != target
+        for sample in _training_samples(bundle)
+        if _benchmark_name(sample.dataset) != target
     ]
-    return target_name, train_samples, list(target_bundle.samples)
+    return target_bundle.source, train_samples, _test_samples(target_bundle.samples)
 
 
 def dfme_cross_domain_splits(
@@ -421,12 +465,11 @@ def dfme_cross_domain_splits(
     dfme_test_a: Optional[DatasetBundle] = None,
     dfme_test_b: Optional[DatasetBundle] = None,
 ) -> Dict[str, Tuple[List[MESample], List[MESample]]]:
-    splits: Dict[str, Tuple[List[MESample], List[MESample]]] = {}
-    if dfme_test_a is not None:
-        splits["Test-A"] = (list(dfme_train.samples), list(dfme_test_a.samples))
-    if dfme_test_b is not None:
-        splits["Test-B"] = (list(dfme_train.samples), list(dfme_test_b.samples))
-    return splits
+    return {
+        name: (_training_samples(dfme_train), _test_samples(bundle.samples))
+        for name, bundle in (("Test-A", dfme_test_a), ("Test-B", dfme_test_b))
+        if bundle is not None
+    }
 
 
 __all__ = [

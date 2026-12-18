@@ -12,9 +12,11 @@ from ..config import HIPConfig
 from ..evidence.projectors import EvidenceTokenLayout
 from ..knowledge.au_anatomy import ALL_19_AUS, AU_ANATOMY, canonical_au_code
 from ..knowledge.maumg import MAUMGGuide
-from ..schemas import locate_response_layer_char_spans
+from ..schemas import HIP_LAYER_KEYS
 
-NEG_INF = -1e4
+NEG_INF = float("-inf")
+_LAYER_MARKERS = [(f'"{key}"', i) for i, (key, _) in enumerate(HIP_LAYER_KEYS, 1)]
+_LAYER_MARKERS.append(("<answer>", 6))
 
 
 @dataclass
@@ -35,23 +37,29 @@ def _find_au_char_intervals(response_text: str, au: str) -> List[Tuple[int, int]
     code = canonical_au_code(au) or au
     num = code[2:]
     anat = AU_ANATOMY.get(code, "")
-    patterns = [
-        rf"\b{code}[LR]?\b",
-        rf'"au"\s*:\s*{num}\b',
-        rf'"AU"\s*:\s*{num}\b',
-    ]
+    patterns = [rf"\bAU\s*[LR]?{num}[LR]?\b"]
     if anat:
         patterns.append(re.escape(anat))
     intervals: List[Tuple[int, int]] = []
     for pat in patterns:
         for m in re.finditer(pat, response_text, flags=re.IGNORECASE):
             intervals.append(m.span())
+    for match in re.finditer(rf'"au"\s*:\s*"?({num})\b', response_text, re.I):
+        intervals.append(match.span(1))
+    for arr in re.finditer(
+        r'"(?:\w*_AUs(?:_active)?|activated|suppressed)"\s*:\s*\[([^\[\]{}]*)\]',
+        response_text, re.I,
+    ):
+        for match in re.finditer(rf"\b{num}\b", arr[1]):
+            intervals.append((arr.start(1) + match.start(), arr.start(1) + match.end()))
     return intervals
 
 
 def _find_answer_emotion_char_span(response_text: str) -> Optional[Tuple[int, int]]:
     ans_pos = response_text.find("<answer>")
-    search_from = ans_pos if ans_pos != -1 else 0
+    if ans_pos == -1:
+        return None
+    search_from = ans_pos
     sub = response_text[search_from:]
     m = re.search(r'"emotion"\s*:\s*"([a-zA-Z_]+)"', sub)
     if m:
@@ -66,11 +74,17 @@ def partition_sequence_tokens(
     n_response_tokens: Optional[int] = None,
 ) -> SequenceTokenPartition:
     prefix_len = layout.prefix_length
-    char_spans = locate_response_layer_char_spans(response_text)
+    boundaries = []
+    for marker, layer in _LAYER_MARKERS:
+        pos = response_text.find(marker)
+        if pos >= 0:
+            boundaries.append((pos + len(marker), layer))
     text_len = max(1, len(response_text))
 
     if response_token_offsets is not None:
         offsets = list(response_token_offsets)
+        if n_response_tokens is not None and len(offsets) != n_response_tokens:
+            raise ValueError("Token offsets must match the completion length")
     else:
         n_resp = int(n_response_tokens if n_response_tokens is not None else max(6, len(response_text.split())))
         step = text_len / max(1, n_resp)
@@ -80,15 +94,12 @@ def partition_sequence_tokens(
     layer_spans: Dict[int, List[int]] = {l: [] for l in range(7)}
     layer_spans[0] = list(range(prefix_len))
 
-    for r_idx, (c_lo, c_hi) in enumerate(offsets):
+    assigned = 1
+    for r_idx, (_, c_hi) in enumerate(offsets):
         abs_idx = prefix_len + r_idx
-        mid = 0.5 * (c_lo + c_hi)
-        assigned = 6
-        for layer_id in (1, 2, 3, 4, 5, 6):
-            span = char_spans.get(layer_id)
-            if span and span[0] <= mid < span[1]:
-                assigned = layer_id
-                break
+        for end, stage in boundaries:
+            if c_hi >= end:
+                assigned = max(assigned, stage)
         token_layers.append(assigned)
         layer_spans[assigned].append(abs_idx)
 
@@ -113,8 +124,6 @@ def partition_sequence_tokens(
         for r_idx, (c_lo, c_hi) in enumerate(offsets):
             if c_lo < ehi and c_hi > elo:
                 emo_tokens.append(prefix_len + r_idx)
-    if not emo_tokens and layer_spans[6]:
-        emo_tokens = list(layer_spans[6][:2])
 
     return SequenceTokenPartition(
         layout=layout,
@@ -125,6 +134,34 @@ def partition_sequence_tokens(
     )
 
 
+def partition_generated_tokens(
+    layout: EvidenceTokenLayout,
+    response_text: str,
+    completion_ids: torch.Tensor,
+    tokenizer: Any,
+) -> SequenceTokenPartition:
+    ids = completion_ids.reshape(-1).tolist()
+    if tokenizer is None:
+        return partition_sequence_tokens(layout, response_text, n_response_tokens=len(ids))
+    offsets = []
+    if callable(tokenizer):
+        try:
+            enc = tokenizer(response_text, add_special_tokens=False, return_offsets_mapping=True)
+            if list(enc["input_ids"]) == ids:
+                offsets = enc["offset_mapping"]
+        except (TypeError, KeyError, ValueError, NotImplementedError):
+            pass
+    if len(offsets) != len(ids):
+        offsets = []
+        lo = 0
+        for end in range(1, len(ids) + 1):
+            prefix = tokenizer.decode(ids[:end], skip_special_tokens=False)
+            hi = min(len(response_text), max(lo, len(prefix.rstrip("\ufffd"))))
+            offsets.append((lo, hi))
+            lo = hi
+    return partition_sequence_tokens(layout, response_text, offsets, len(ids))
+
+
 def build_token_causal_mask(
     partition: SequenceTokenPartition,
     motion_supported_aus: Set[str],
@@ -133,30 +170,18 @@ def build_token_causal_mask(
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     t_total = partition.total_length
-    mask = torch.full((t_total, t_total), NEG_INF, dtype=dtype, device=device)
-
-    visible_prefix_by_layer: Dict[int, Set[int]] = {
-        l: set(
-            partition.layout.visible_prefix_indices_for_layer(
-                l, motion_supported_aus, activated_aus
-            )
-        )
-        for l in range(7)
-    }
-    response_by_layer: Dict[int, Set[int]] = {
-        l: set(partition.layer_spans.get(l, [])) for l in range(1, 7)
-    }
-
-    for t in range(t_total):
-        ell = partition.token_layers[t]
-        allowed: Set[int] = set(visible_prefix_by_layer[ell])
-        if ell >= 1:
-            allowed.update(response_by_layer[ell])
-        if ell >= 2:
-            allowed.update(response_by_layer[ell - 1])
-        allowed.add(t)
-        valid_ancestors = [tp for tp in allowed if tp <= t]
-        mask[t, valid_ancestors] = 0.0
+    stages = torch.tensor(partition.token_layers, device=device)
+    visible = torch.zeros((7, t_total), dtype=torch.bool, device=device)
+    for layer in range(7):
+        visible[layer, partition.layout.visible_prefix_indices_for_layer(
+            layer, motion_supported_aus, activated_aus
+        )] = True
+        if layer:
+            visible[layer, partition.layer_spans[layer]] = True
+        if layer >= 2:
+            visible[layer, partition.layer_spans[layer - 1]] = True
+    allowed = visible.index_select(0, stages).tril_()
+    mask = torch.zeros_like(allowed, dtype=dtype).masked_fill_(~allowed, NEG_INF)
 
     return mask.unsqueeze(0).unsqueeze(0)
 
@@ -168,9 +193,9 @@ def select_intervention_target_au(
     emotion: str,
     rng: Optional[np.random.Generator] = None,
 ) -> str:
-    mode = (intervention or "anchor_zeroing").strip().lower()
+    mode = (intervention or "token_mask").strip().lower()
     code = canonical_au_code(au) or au
-    if mode in ("anchor_zeroing", "anchor_conditional_replacement"):
+    if mode in ("token_mask", "anchor_zeroing", "anchor_conditional_replacement"):
         return code
     all_list = list(ALL_19_AUS)
     idx = all_list.index(code) if code in all_list else 0
@@ -184,7 +209,7 @@ def select_intervention_target_au(
         _, ctx, noise = maumg.partition(emotion)
         pool = sorted(noise | ctx) or all_list
         return pool[idx % len(pool)]
-    return code
+    raise ValueError(f"Unknown AU intervention: {intervention}")
 
 
 def build_counterfactual_mask(
@@ -205,12 +230,9 @@ def build_counterfactual_mask(
     if not t_a:
         return m_cfi.unsqueeze(0).unsqueeze(0)
 
-    target_cols = sorted(t_a)
-    for t in range(t_total):
-        if partition.token_layers[t] >= 3:
-            cols = [c for c in target_cols if c < t]
-            if cols:
-                m_cfi[t, cols] = NEG_INF
+    rows = torch.tensor([i for i, layer in enumerate(partition.token_layers) if layer >= 3],
+                        device=device, dtype=torch.long)
+    m_cfi[rows[:, None], sorted(t_a)] = NEG_INF
 
     return m_cfi.unsqueeze(0).unsqueeze(0)
 
@@ -230,17 +252,7 @@ class IncrementalHIPMaskTracker:
         self.token_layers: List[int] = [0] * layout.prefix_length
 
     def current_layer_from_text(self, text: str) -> int:
-        if "<answer>" in text:
-            return 6
-        if '"meta_cognition"' in text:
-            return 5
-        if '"counterfactual"' in text:
-            return 4
-        if '"causal"' in text:
-            return 3
-        if '"mapping"' in text:
-            return 2
-        return 1
+        return max((layer for marker, layer in _LAYER_MARKERS if marker in text), default=1)
 
     def step_token(
         self,
@@ -272,15 +284,11 @@ def _emotion_span_prob(
 ) -> torch.Tensor:
     valid_pos = [int(p) for p in emotion_positions if 1 <= int(p) < input_ids.shape[1]]
     if not valid_pos:
-        valid_pos = [max(1, input_ids.shape[1] - 1)]
-    log_probs = F.log_softmax(logits.float(), dim=-1)
-    token_lps: List[torch.Tensor] = []
-    for pos in valid_pos:
-        target_tok = input_ids[:, pos]
-        lp = log_probs[:, pos - 1, :].gather(-1, target_tok.unsqueeze(-1)).squeeze(-1)
-        token_lps.append(lp)
-    mean_lp = torch.stack(token_lps, dim=-1).mean(dim=-1)
-    return torch.exp(mean_lp)
+        return logits.new_zeros(input_ids.shape[0], dtype=torch.float32)
+    pred = logits[:, [p - 1 for p in valid_pos]].float()
+    target = input_ids[:, valid_pos].to(logits.device)
+    lp = F.log_softmax(pred, dim=-1).gather(-1, target.unsqueeze(-1))
+    return lp.squeeze(-1).mean(dim=-1).exp()
 
 
 def evaluate_counterfactual_drops(
@@ -291,33 +299,28 @@ def evaluate_counterfactual_drops(
     path_aus: Sequence[str],
     maumg: Optional[MAUMGGuide] = None,
     emotion: str = "",
-    intervention: str = "anchor_zeroing",
+    intervention: str = "token_mask",
     inputs_embeds: Optional[torch.Tensor] = None,
     inactive_aus: Optional[Set[str]] = None,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     guide = maumg or MAUMGGuide()
-    mode = (intervention or "anchor_zeroing").strip().lower()
-    aus_list = list(path_aus)
+    mode = (intervention or "token_mask").strip().lower()
+    aus_list = list(dict.fromkeys(path_aus))
 
-    if not aus_list:
-        if inputs_embeds is not None:
-            try:
-                logits_base = forward_logits_fn(m_causal, inputs_embeds)
-            except TypeError:
-                logits_base = forward_logits_fn(m_causal)
-        else:
-            logits_base = forward_logits_fn(m_causal)
-        p_0 = _emotion_span_prob(logits_base, input_ids, partition.emotion_answer_tokens)
-        return p_0, {}
+    if not partition.emotion_answer_tokens:
+        zero = m_causal.new_zeros((1,), dtype=torch.float32)
+        return zero, {au: zero for au in aus_list}
 
     is_replacement = mode == "anchor_conditional_replacement"
+    if is_replacement and inputs_embeds is None:
+        raise ValueError("Conditional replacement requires evidence embeddings")
     mask_list: List[torch.Tensor] = [m_causal]
     embed_list: List[torch.Tensor] = (
         [inputs_embeds] if inputs_embeds is not None else []
     )
 
     inactive_pool = sorted(
-        (inactive_aus if inactive_aus else set(ALL_19_AUS)) - set(aus_list)
+        (inactive_aus if inactive_aus is not None else set(ALL_19_AUS)) - set(aus_list)
     )
     for au in aus_list:
         target_au = select_intervention_target_au(au, mode, guide, emotion)
@@ -326,12 +329,12 @@ def evaluate_counterfactual_drops(
             target_au,
             device=m_causal.device,
             dtype=m_causal.dtype,
-            mask_prefix_evidence=(not is_replacement or inputs_embeds is None),
+            mask_prefix_evidence=not is_replacement,
         )
-        mask_list.append((m_causal + m_cfi).clamp(min=NEG_INF))
+        mask_list.append(m_causal + m_cfi)
 
         if inputs_embeds is not None:
-            mod_emb = inputs_embeds.clone()
+            mod_emb = inputs_embeds.clone() if is_replacement else inputs_embeds
             if is_replacement:
                 code = canonical_au_code(target_au) or target_au
                 static_idx = partition.layout.static_index_by_au.get(code)
@@ -351,33 +354,19 @@ def evaluate_counterfactual_drops(
                     mod_emb[:, dyn_indices, :] = all_dyn_mean.expand(-1, len(dyn_indices), -1)
             embed_list.append(mod_emb)
 
-    batched_masks = torch.cat(mask_list, dim=0)
-    batched_ids = input_ids.expand(len(mask_list), -1)
-
     if inputs_embeds is not None:
-        batched_embeds = torch.cat(embed_list, dim=0)
-        try:
-            batched_logits = forward_logits_fn(batched_masks, batched_embeds)
-            all_probs = _emotion_span_prob(
-                batched_logits, batched_ids, partition.emotion_answer_tokens
-            )
-            p_0 = all_probs[0:1]
-            deltas = {
-                au: F.relu(p_0 - all_probs[idx + 1 : idx + 2])
-                for idx, au in enumerate(aus_list)
-            }
-            return p_0, deltas
-        except TypeError:
-            pass
-
-    logits_base = forward_logits_fn(mask_list[0])
-    p_0 = _emotion_span_prob(logits_base, input_ids, partition.emotion_answer_tokens)
-    deltas = {}
-    for idx, au in enumerate(aus_list):
-        logits_cf = forward_logits_fn(mask_list[idx + 1])
-        p_cf = _emotion_span_prob(logits_cf, input_ids, partition.emotion_answer_tokens)
-        deltas[au] = F.relu(p_0 - p_cf)
-    return p_0, deltas
+        batched_masks = torch.cat(mask_list, dim=0)
+        batched_ids = input_ids.expand(len(mask_list), -1)
+        batched_embeds = torch.cat(embed_list) if is_replacement else inputs_embeds.expand(len(mask_list), -1, -1)
+        logits = forward_logits_fn(batched_masks, batched_embeds)
+        probs = _emotion_span_prob(logits, batched_ids, partition.emotion_answer_tokens)
+    else:
+        probs = torch.cat([
+            _emotion_span_prob(forward_logits_fn(mask), input_ids, partition.emotion_answer_tokens)
+            for mask in mask_list
+        ])
+    p_0 = probs[:1]
+    return p_0, {au: F.relu(p_0 - probs[i:i+1]) for i, au in enumerate(aus_list, 1)}
 
 
 def compute_differentiable_causal_loss(
@@ -396,6 +385,10 @@ def compute_differentiable_causal_loss(
     inactive_aus: Optional[Set[str]] = None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     cfg = hip_cfg or HIPConfig()
+    path_aus = list(dict.fromkeys(canonical_au_code(a) or a for a in path_aus))
+    if not path_aus or emotion == "other":
+        zero = s_auth_tensor.new_zeros((), dtype=torch.float32)
+        return zero, dict.fromkeys(("loss_causal", "s_auth", "delta_max", "h_w_sq", "eta_p"), 0.0)
 
     _, deltas = evaluate_counterfactual_drops(
         forward_logits_fn=forward_logits_fn,
@@ -409,24 +402,15 @@ def compute_differentiable_causal_loss(
         inputs_embeds=inputs_embeds,
         inactive_aus=inactive_aus,
     )
-    if deltas:
-        delta_stack = torch.stack([d.mean() for d in deltas.values()])
-        delta_max = delta_stack.max()
-    else:
-        delta_max = torch.zeros((), device=m_causal.device, dtype=torch.float32)
-
-    if path_aus:
-        outside = len([a for a in path_aus if (canonical_au_code(a) or a) not in motion_supported_aus])
-        eta_p_val = float(outside) / float(len(path_aus))
-    else:
-        eta_p_val = 0.0
-    eta_p = torch.tensor(eta_p_val, device=m_causal.device, dtype=torch.float32)
+    delta_max = torch.stack([d.mean() for d in deltas.values()]).max().to(s_auth_tensor.device)
+    supported = {canonical_au_code(a) or a for a in motion_supported_aus}
+    eta_p_val = len(set(path_aus) - supported) / len(path_aus)
 
     hinge_auth = F.relu(float(cfg.tau_auth) - s_auth_tensor.float().mean())
     hinge_cfi = F.relu(float(cfg.tau_cfi) - delta_max.float())
     h_sq = (h_w_tensor.float().mean()) ** 2
 
-    loss_causal = 0.25 * (hinge_auth + hinge_cfi + h_sq + eta_p)
+    loss_causal = 0.25 * (hinge_auth + hinge_cfi + h_sq + eta_p_val)
     stats = {
         "loss_causal": float(loss_causal.detach().item()),
         "s_auth": float(s_auth_tensor.detach().mean().item()),
@@ -441,6 +425,7 @@ __all__ = [
     "NEG_INF",
     "SequenceTokenPartition",
     "partition_sequence_tokens",
+    "partition_generated_tokens",
     "build_token_causal_mask",
     "select_intervention_target_au",
     "build_counterfactual_mask",

@@ -4,9 +4,8 @@ import torch.nn.functional as F
 import timm
 import math
 
-import sys
 from model.backbone.patch_embed import PatchEmbed
-from thirdparty.DepthAnythingV2.depth_anything_v2.dpt import DPTHead
+from model.backbone.depth_adapter import depth_module, intermediate_features
 
 MODEL_CONFIGS = {
     'vitl': {'encoder': 'vit_large_patch16_224', 'features': 256, 'out_channels': [256, 512, 1024, 1024]},
@@ -19,7 +18,7 @@ class VisionTransformer(nn.Module):
         super(VisionTransformer, self).__init__()
         model = timm.create_model(
             MODEL_CONFIGS[model_name]['encoder'],
-            pretrained=True,
+            pretrained=False,
             num_classes=0,
         )
         self.intermediate_layer_idx = {
@@ -38,7 +37,7 @@ class VisionTransformer(nn.Module):
         self.output_dim = MODEL_CONFIGS[model_name]['features']
         self.pos_embed = nn.Parameter(torch.zeros(1, 64, self.embed_dim))
         self.patch_embed = PatchEmbed(img_size=self.img_size, patch_size=self.patch_size, in_chans=input_dim, embed_dim=self.embed_dim)
-        self.dpt_head = DPTHead(self.embed_dim, MODEL_CONFIGS[model_name]['features'], out_channels=MODEL_CONFIGS[model_name]['out_channels'])
+        self.dpt_head = depth_module().DPTHead(self.embed_dim, MODEL_CONFIGS[model_name]['features'], out_channels=MODEL_CONFIGS[model_name]['out_channels'])
 
     def interpolate_pos_encoding(self, x, h, w):
         previous_dtype = x.dtype
@@ -74,7 +73,7 @@ class VisionTransformer(nn.Module):
                 outputs.append([x])
 
         patch_h, patch_w = h // self.patch_size, w // self.patch_size
-        out, path_1, path_2, path_3, path_4 = self.dpt_head.forward(outputs, patch_h, patch_w, return_intermediate=True)
+        out, path_1, path_2, path_3, path_4 = intermediate_features(self.dpt_head, outputs, patch_h, patch_w)
         out = F.interpolate(out, (h, w), mode="bilinear", align_corners=True)
         return {'out': out, 'path_1':path_1, 'path_2':path_2, 'path_3':path_3, 'path_4':path_4}
 

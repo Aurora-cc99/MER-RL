@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from .config import MERRLConfig, load_config
+from .data.paths import sample_keyframe_indices
 from .evidence.expert_description import (
     ExpertDescriptionAnalyzer,
     build_29_roi_boxes,
@@ -16,14 +17,10 @@ from .evidence.expert_description import (
 )
 from .evidence.expert_graph import crop_au_regions_from_keyframes
 from .evidence.projectors import EvidenceTokenLayout
-from .hip.causal_mask import (
-    build_token_causal_mask,
-    evaluate_counterfactual_drops,
-    partition_sequence_tokens,
-)
+from .hip.causal_mask import partition_generated_tokens
 from .hip.layers import HIPChainArtifacts, HIPReasoner
 from .hip.templates import build_qta_system_prompt, build_qta_user_prompt
-from .knowledge.au_anatomy import ALL_19_AUS, canonical_au_code
+from .knowledge.au_anatomy import ALL_19_AUS
 from .knowledge.maumg import MAUMGGuide
 from .llm.client import LLMClient
 from .llm.local_models import load_local_backbone
@@ -62,7 +59,11 @@ class MERRLPipeline:
     ) -> "MERRLPipeline":
         cfg = config or load_config()
         ckpt = Path(checkpoint_dir)
+        if not ckpt.is_dir():
+            raise FileNotFoundError(f"Checkpoint directory not found: {ckpt}")
         sft_dir = Path(sft_checkpoint_dir) if sft_checkpoint_dir else ckpt
+        if not sft_dir.is_dir():
+            raise FileNotFoundError(f"SFT checkpoint not found: {sft_dir}")
 
         maumg_candidates = [
             ckpt / "maumg_fold.json",
@@ -71,6 +72,8 @@ class MERRLPipeline:
             sft_dir / "maumg.json",
         ]
         maumg_file = next((p for p in maumg_candidates if p.is_file()), None)
+        if maumg_file is None and not dry_run:
+            raise FileNotFoundError("Missing training-fold MAUMG priors in checkpoint directories")
         maumg = (
             MAUMGGuide.load(maumg_file, cfg.maumg)
             if maumg_file is not None
@@ -85,24 +88,13 @@ class MERRLPipeline:
         ]
         heads_file = next((p for p in heads_candidates if p.is_file()), None)
 
+        if heads_file is None:
+            raise FileNotFoundError("Missing evidence_and_hip_heads.pt in checkpoint directories")
         if dry_run:
             sys_mod = MERRLSFTSystem(cfg, maumg, backbone_model=None, llm_hidden_dim=128)
-            if heads_file is not None:
-                sys_mod.load_evidence_heads(heads_file.parent)
+            sys_mod.load_evidence_heads(heads_file.parent)
             sys_mod.eval()
             return cls(config=cfg, maumg=maumg, trained_system=sys_mod, tokenizer=None)
-
-        loaded = load_local_backbone(
-            cfg.llm.backbone,
-            paths_cfg=cfg.paths,
-            explicit_weights_path=weights_dir,
-            dtype=cfg.llm.dtype,
-            quantization=cfg.llm.quantization,
-            device_map=cfg.llm.device_map,
-        )
-        model = loaded.model
-
-        from peft import PeftModel
 
         sft_adapter = next(
             (
@@ -127,23 +119,33 @@ class MERRLPipeline:
             None,
         )
 
-        if sft_adapter is not None and rl_adapter is not None:
-            model = PeftModel.from_pretrained(model, str(sft_adapter), is_trainable=False)
-            if hasattr(model, "merge_and_unload"):
-                model = model.merge_and_unload()
+        if sft_adapter is None:
+            raise FileNotFoundError("Missing SFT LoRA adapter. For RL checkpoints, supply --sft-checkpoint.")
+        if sft_dir != ckpt and rl_adapter is None:
+            raise FileNotFoundError(f"No RPGPO or CGPR adapter under {ckpt}")
+        loaded = load_local_backbone(
+            cfg.llm.backbone,
+            paths_cfg=cfg.paths,
+            explicit_weights_path=weights_dir,
+            dtype=cfg.llm.dtype,
+            quantization=cfg.llm.quantization,
+            device_map=cfg.llm.device_map,
+        )
+        model = loaded.model
+
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, str(sft_adapter), is_trainable=False)
+        if rl_adapter is not None:
+            model = model.merge_and_unload()
             model = PeftModel.from_pretrained(model, str(rl_adapter), is_trainable=False)
-        elif rl_adapter is not None:
-            model = PeftModel.from_pretrained(model, str(rl_adapter), is_trainable=False)
-        elif sft_adapter is not None:
-            model = PeftModel.from_pretrained(model, str(sft_adapter), is_trainable=False)
 
         text_cfg = getattr(model.config, "text_config", model.config)
         hidden_dim = int(getattr(text_cfg, "hidden_size", 4096))
         sys_mod = MERRLSFTSystem(
             cfg, maumg, backbone_model=model, llm_hidden_dim=hidden_dim
-        ).to(loaded.device)
-        if heads_file is not None:
-            sys_mod.load_evidence_heads(heads_file.parent)
+        ).place_heads(loaded.device)
+        sys_mod.load_evidence_heads(heads_file.parent)
         sys_mod.eval()
         return cls(
             config=cfg,
@@ -213,23 +215,20 @@ class MERRLPipeline:
         assert self.trained_system is not None
         sys_mod = self.trained_system
         sys_mod.eval()
-        device = next(sys_mod.parameters()).device
+        device = next(sys_mod.projector.parameters()).device
 
         flow_desc = self.analyzer.records_to_feature_tensor(roi_records).unsqueeze(0).to(device)
         region_feats = None
         if au_crops is not None:
             au_crops = au_crops.to(device)
+        elif sys_mod.backbone is not None:
+            raise ValueError("Trained inference requires the clip's AU crops")
         else:
             region_feats = torch.zeros(
                 (1, self.config.evidence.n_keyframes, len(ALL_19_AUS), self.config.evidence.feature_dim),
                 dtype=torch.float32,
                 device=device,
             )
-            au_idx_map = {a: i for i, a in enumerate(ALL_19_AUS)}
-            for a in base_artifacts.activated_aus:
-                code = canonical_au_code(a)
-                if code in au_idx_map:
-                    region_feats[0, :, au_idx_map[code], :] = 0.25
 
         ev_toks, _, _, _ = sys_mod.encode_evidence_prefix(
             flow_descriptors=flow_desc,
@@ -238,7 +237,7 @@ class MERRLPipeline:
         )
         prompt_str = (
             f"{build_qta_system_prompt()}\n\n"
-            f"{build_qta_user_prompt(roi_records, dataset=dataset)}\n"
+            f"{build_qta_user_prompt(roi_records, dataset=dataset, include_motion=False)}\n"
         )
         if self.tokenizer is not None and hasattr(self.tokenizer, "__call__"):
             p_ids = list(self.tokenizer(prompt_str, add_special_tokens=True)["input_ids"])
@@ -262,44 +261,32 @@ class MERRLPipeline:
             min_chars=self.config.reward.min_response_chars,
             max_chars=self.config.reward.max_response_chars,
         )
-        if r_fmt >= 0.8:
+        if r_fmt == 1.0:
             parsed = parse_qta_response(gen_txt)
             layout = EvidenceTokenLayout.build(n_instruction_tokens=len(p_ids))
-            part = partition_sequence_tokens(
-                layout, gen_txt, n_response_tokens=int(comp_ids.shape[1])
+            part = partition_generated_tokens(layout, gen_txt, comp_ids, self.tokenizer)
+            refined = sys_mod.verify_generated_response(
+                ev_toks, prompt_tensor, comp_ids, part, roi_records,
+                base_artifacts.motion_supported_aus, base_artifacts.activated_aus,
+                base_artifacts.e_route, parsed.path_aus, parsed.predicted_emotion,
             )
-            text_ids = torch.cat([prompt_tensor, comp_ids], dim=1)
-            text_embeds = sys_mod.embed_text_tokens(text_ids)
-            full_embeds = torch.cat([ev_toks.to(text_embeds.dtype), text_embeds], dim=1)
-            full_ids = torch.cat(
-                [torch.zeros((1, ev_toks.shape[1]), dtype=torch.long, device=device), text_ids],
-                dim=1,
-            )
-            m_causal = build_token_causal_mask(
-                part, base_artifacts.motion_supported_aus, base_artifacts.activated_aus, device=device
-            )
-            _, deltas = evaluate_counterfactual_drops(
-                forward_logits_fn=lambda masks, embs=None: sys_mod.forward_mllm_with_mask(
-                    embs if embs is not None else full_embeds, masks
-                ),
-                input_ids=full_ids,
-                partition=part,
-                m_causal=m_causal,
-                path_aus=(parsed.path_aus or base_artifacts.path_aus),
-                maumg=self.maumg,
-                emotion=parsed.predicted_emotion,
-                intervention=self.config.hip.cfi_intervention,
-                inputs_embeds=full_embeds,
-            )
-            cf_map = {k: float(v.mean().item()) for k, v in deltas.items()}
-            refined = self.reasoner.run_full(
-                roi_records=roi_records,
-                counterfactual_drops=cf_map,
-            )
+            cf = parsed.think["counterfactual"]
+            measured = refined.qta.think["counterfactual"]
+            cf["counterfactual_analysis"] = measured["counterfactual_analysis"]
+            for key in ("delta_P_mean", "delta_P_max", "S_CoT", "z_acc"):
+                cf["verdict"][key] = measured["verdict"][key]
+            for key in ("suppression_confidence", "confidence_final"):
+                value = refined.qta.answer[key]
+                parsed.think["meta_cognition"][key] = value
+                parsed.answer[key] = value
+            parsed.think["meta_cognition"]["final_emotion"] = parsed.predicted_emotion
+            parsed.raw_text = parsed.serialize()
             refined.qta = parsed
             refined.final_emotion = parsed.predicted_emotion
             return refined
 
+        if self.tokenizer is not None:
+            raise ValueError(f"Invalid HIP response from trained policy (format reward {r_fmt:.2f})")
         return base_artifacts
 
     def infer_from_records(
@@ -325,13 +312,13 @@ class MERRLPipeline:
             min_chars=self.config.reward.min_response_chars,
             max_chars=self.config.reward.max_response_chars,
         )
-        if r_fmt >= 0.8:
+        if r_fmt == 1.0:
             parsed: QTAResponse = parse_qta_response(gen.text)
             artifacts.qta = parsed
             artifacts.final_emotion = parsed.predicted_emotion
         else:
             LOGGER.warning(
-                "LLM output format score %.2f < 0.80; falling back to token-masked HIP verifier.",
+                "LLM output format score %.2f < 1.0. Using the HIP verifier.",
                 r_fmt,
             )
         return artifacts
@@ -362,41 +349,32 @@ class MERRLPipeline:
         if len(frames) < 3:
             raise ValueError(f"Clip directory {folder} requires at least 3 frames.")
 
-        onset_p = (
-            frames[0]
-            if onset_idx is None
-            else frames[max(0, min(len(frames) - 1, onset_idx))]
-        )
-        apex_p = (
-            frames[len(frames) // 2]
-            if apex_idx is None
-            else frames[max(0, min(len(frames) - 1, apex_idx))]
-        )
-        offset_p = (
-            frames[-1]
-            if offset_idx is None
-            else frames[max(0, min(len(frames) - 1, offset_idx))]
-        )
+        onset = 0 if onset_idx is None else onset_idx
+        offset = len(frames) - 1 if offset_idx is None else offset_idx
+        apex = (onset + offset + 1) // 2 if apex_idx is None else apex_idx
+        if not 0 <= onset <= apex <= offset < len(frames):
+            raise ValueError("Expected 0 <= onset <= apex <= offset < frame count")
+        onset_p, apex_p, offset_p = frames[onset], frames[apex], frames[offset]
 
         records = self.extract_motion_records_from_images(onset_p, apex_p, offset_p)
 
         au_crops = None
         if self.trained_system is not None:
             k_f = self.config.evidence.n_keyframes
-            step_indices = np.linspace(0, len(frames) - 1, num=k_f, dtype=int)
+            step_indices = sample_keyframe_indices(onset, apex, offset, k_f)
             kf_rgbs = []
             kf_boxes = []
             for idx in step_indices:
                 bgr = cv2.imread(str(frames[int(idx)]), cv2.IMREAD_COLOR)
-                if bgr is not None:
-                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                    lm = detect_68_landmarks(rgb, self.config.paths.dlib_predictor)
-                    kf_rgbs.append(rgb)
-                    kf_boxes.append(build_29_roi_boxes(lm, rgb.shape[1], rgb.shape[0]))
-            if len(kf_rgbs) == k_f:
-                au_crops = crop_au_regions_from_keyframes(
-                    kf_rgbs, kf_boxes, crop_size=self.config.evidence.crop_size
-                )
+                if bgr is None:
+                    raise FileNotFoundError(f"Could not read frame: {frames[idx]}")
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                lm = detect_68_landmarks(rgb, self.config.paths.dlib_predictor)
+                kf_rgbs.append(rgb)
+                kf_boxes.append(build_29_roi_boxes(lm, rgb.shape[1], rgb.shape[0]))
+            au_crops = crop_au_regions_from_keyframes(
+                kf_rgbs, kf_boxes, crop_size=self.config.evidence.crop_size
+            )
 
         artifacts = self.infer_from_records(
             records, dataset=dataset, use_llm=use_llm, au_crops=au_crops
@@ -409,9 +387,11 @@ class MERRLPipeline:
                 "offset": offset_p.name,
             },
             "emotion": artifacts.final_emotion,
-            "coarse_emotion": artifacts.e_coarse,
+            "coarse_emotion": self.maumg.coarse_of(artifacts.final_emotion),
+            "routed_emotion": artifacts.e_route,
             "activated_aus": sorted(artifacts.activated_aus),
             "path_aus": artifacts.path_aus,
+            "delta_by_au": artifacts.delta_by_au,
             "S_auth": artifacts.s_auth,
             "S_CoT": artifacts.s_cot,
             "z_acc": artifacts.z_acc,

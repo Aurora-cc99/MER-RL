@@ -5,31 +5,24 @@ from typing import Sequence
 
 from ..schemas import ADJUDICATED_EMOTIONS, PhaseROIMotionRecord
 
-L1_TEMPLATE = """[SYSTEM] You are a facial motion analyst with FACS anatomical knowledge.
-Constraints: (1) L1 must not judge AU activation (L2) or emotion category (L3);
-(2) defer to the quantitative MotionPrompt values, FlowMap serves only for visual verification;
-(3) the salience labels {anchor, ctx, noise} are looked up from the MAUMG table and do not constitute an emotion judgment.
+L1_TEMPLATE = """[SYSTEM] For each retained ROI, report phase, magnitude, direction, coherence and directional agreement with candidate AUs. Mark motions at or below 0.15 pixels as below_gate."""
 
-[USER] For facial ROIs with motion magnitude > 0.15 px, report as a positive candidate the three structured evidence types of Eq. (A.5). ROIs at or below 0.15 px corresponding to anatomically expected but absent AUs are retained as negative evidence (below_gate=true)."""
+L2_TEMPLATE = """[SYSTEM] Map motion-supported AUs to primary ROIs. Require a full or partial directional match, magnitude above the AU threshold, and coherence above 0.40. Normalize the largest retained magnitude by the saturation threshold, capped at 1. Report AU12 asymmetry, routing support and the weighted mean separately."""
 
-L2_TEMPLATE = """[SYSTEM] You are a FACS-certified anatomical AU analyst. Convert the L1 (P layer) motion observations into an AU activation set and compute salience-weighted support Sup(e) across {E_query} using direction_fit in {FIT, PARTIAL}, magnitude > tau_a^m, and coherence > tau_c_gate (= 0.4), assigning w_a = min(1, mag / tau_a^sat)."""
+L3_TEMPLATE = """[SYSTEM] Route AU6 or AU12 to positive unless AU12 is asymmetric. Otherwise route AU1 and AU2 with AU5, AU25 or AU26 to surprise, and all remaining cases to negative. Select the highest support on the route and the two highest remaining scores across all labels. Use the unrounded margin for the tier and report the best path of one to three distinct AUs."""
 
-L3_TEMPLATE = """[SYSTEM] You are an emotion-attribution expert grounded in the AU causal graph and the NOTEARS acyclicity function. Execute anchor-gated coarse routing (bilateral AU6/AU12 -> positive; AU1 & AU2 & (AU5|AU25|AU26) -> surprise; fallback -> negative), select e_route = argmax Sup(e), tier route_margin d_route at (tau_h=0.10, tau_l=0.05), and extract the highest-scoring causal path."""
+L4_TEMPLATE = """[SYSTEM] Verify all three hypotheses. Require at least 0.50 anchor coverage. Confirm the first only if it also exceeds both rivals in coverage or excludes both. Otherwise return other. Test eligible path deletions separately from fixed-response token masking. Report score drops, credibility and acceptance."""
 
-L4_TEMPLATE = """[SYSTEM] You perform Multi-Hypothesis Verification (MHV) and token-masked Counterfactual Intervention (CF) on the top-3 L3 candidates (H1, H2, H3), evaluating anchor sufficiency S_suf, mutual exclusion Xi_{1,j}, path-deletion necessity Nec_i, counterfactual probability drop Delta_a, chain credibility S_CoT, and acceptance gate z_acc (abstaining to 'other' when f_suf = 0)."""
-
-L5_TEMPLATE = """[SYSTEM] You are an expert in expression-prototype matching and confidence calibration. Compute prototype Jaccard coverage S_proto = |A_expr & A_proto| / |A_expr | A_proto|, record present/absent/masking AUs, fuse S_conf = 0.30*d_route + 0.30*S_suf(H1) + 0.20*S_proto + 0.20*I[Delta_P^max >= tau_cfi], and summarize the FACS evidence in one sentence."""
+L5_TEMPLATE = """[SYSTEM] List expressed AUs, missing prototype AUs and extra AUs. Report Jaccard coverage and combine the routing margin, anchor sufficiency, coverage and masking indicator with weights 0.30, 0.30, 0.20 and 0.20. Describe the movements in one sentence."""
 
 
 def build_qta_system_prompt() -> str:
     return (
-        "You are MER-RL, a FACS-grounded causal micro-expression reasoning assistant. "
-        "Reason strictly in five sequential layers inside <think>{...}</think> — "
-        'L1 ("perception"), L2 ("mapping"), L3 ("causal"), L4 ("counterfactual"), and '
-        'L5 ("meta_cognition") — where each layer consumes only its immediate predecessor '
-        "and admitted AU evidence. Then emit <answer>{\"emotion\": ..., "
-        "\"suppression_confidence\": ..., \"causally_necessary_AUs\": [...], "
-        "\"confidence_final\": ...}</answer>."
+        "Analyze facial motion with FACS. Return <think> JSON with five ordered blocks "
+        "perception (L1), mapping (L2), causal (L3), counterfactual (L4), "
+        "meta_cognition (L5). Close </think>, then return <answer> JSON with "
+        "emotion, causally_necessary_AUs, suppression_confidence (prototype coverage) "
+        "and confidence_final. Close </answer>."
     )
 
 
@@ -37,24 +30,28 @@ def build_qta_user_prompt(
     roi_records: Sequence[PhaseROIMotionRecord],
     dataset: str = "",
     candidate_emotions: Sequence[str] = ADJUDICATED_EMOTIONS,
+    include_motion: bool = True,
 ) -> str:
-    salient = [
-        r.to_l1_dict()
-        for r in roi_records
-        if (not r.below_gate) or len(r.au_candidates) > 0
-    ]
-    salient.sort(key=lambda item: (item["below_gate"], -float(item["magnitude_px"]), int(item["roi"])))
-    compact_records = salient[:24]
-    motion_json = json.dumps(compact_records, ensure_ascii=False, separators=(",", ":"))
     ds_tag = f" (benchmark: {dataset})" if dataset else ""
-    cands = ", ".join(candidate_emotions)
-    return (
-        f"Analyze this micro-expression video clip{ds_tag} from its two-phase 29-ROI "
-        f"optical-flow records and AU region tokens.\n"
-        f"Candidate fine-grained emotions: [{cands}] (or 'other' via L4 abstention).\n"
-        f"MotionPrompt records: {motion_json}\n"
-        "Generate the five-layer HIP <think> JSON and final <answer> JSON."
+    prompt = (
+        f"Analyze the facial motion and AU evidence for this clip{ds_tag}. "
+        f"Candidate emotions: {', '.join(candidate_emotions)}. "
+        "Use other only for an L4 abstention."
     )
+    if not include_motion:
+        return prompt
+    salient = sorted(
+        (r for r in roi_records if not r.below_gate or r.au_candidates),
+        key=lambda r: (r.below_gate, -r.magnitude_px, r.roi),
+    )
+    records = [
+        [r.phase, int(r.roi), round(float(r.magnitude_px), 4),
+         round(float(r.direction_deg), 2), round(float(r.coherence), 4)]
+        for phase in ("rise", "fall")
+        for r in [rec for rec in salient if rec.phase == phase][:4]
+    ]
+    motion = json.dumps(records, separators=(",", ":"))
+    return f"{prompt}\nMotion [phase,ROI,pixels,degrees,coherence]: {motion}"
 
 
 __all__ = [

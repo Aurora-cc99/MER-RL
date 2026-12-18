@@ -168,10 +168,12 @@ def load_local_backbone(
     if model is None:
         raise RuntimeError(f"Failed to load {spec.model_id} from {source}: {last_err}") from last_err
     model.eval()
-    try:
-        dev = str(next(model.parameters()).device)
-    except StopIteration:
-        dev = "cuda" if torch.cuda.is_available() else "cpu"
+    embeddings = model.get_input_embeddings()
+    if embeddings is None:
+        raise TypeError(f"{spec.model_id} does not expose input embeddings")
+    dev = str(embeddings.weight.device)
+    if dev == "meta":
+        dev = str(next((p.device for p in model.parameters() if not p.is_meta), "cpu"))
 
     return LoadedBackbone(
         spec=spec,

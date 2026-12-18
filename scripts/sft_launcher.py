@@ -4,8 +4,9 @@ import argparse
 import json
 import logging
 import sys
+from dataclasses import replace
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional, Sequence
 
 import torch
 
@@ -15,7 +16,13 @@ if str(REPO_ROOT) not in sys.path:
 
 from merrl.config import MERRLConfig, load_config
 from merrl.data.datasets import all_19_au_vector
-from merrl.data.me_ecis import ECISRecord, load_ecis_jsonl
+from merrl.data.me_ecis import (
+    ECISRecord,
+    fit_ecis_priors,
+    load_ecis_jsonl,
+    motion_records_from_ecis,
+    save_training_split,
+)
 from merrl.data.paths import DatasetPathError, resolve_dataset_frame_dir
 from merrl.evidence.expert_description import (
     ExpertDescriptionAnalyzer,
@@ -24,14 +31,15 @@ from merrl.evidence.expert_description import (
 )
 from merrl.evidence.expert_graph import crop_au_regions_from_keyframes
 from merrl.evidence.projectors import EvidenceTokenLayout
-from merrl.hip.causal_mask import partition_sequence_tokens
+from merrl.hip.causal_mask import partition_generated_tokens
+from merrl.hip.layers import HIPReasoner
+from merrl.hip.templates import build_qta_system_prompt, build_qta_user_prompt
 from merrl.knowledge.au_anatomy import ALL_19_AUS, canonical_au_code
 from merrl.knowledge.maumg import MAUMGGuide
 from merrl.llm.local_models import apply_merrl_lora, load_local_backbone
 from merrl.schemas import (
     ALL_FINE_EMOTIONS,
     COARSE_EMOTIONS,
-    PhaseROIMotionRecord,
     parse_qta_response,
 )
 from merrl.training.sft import MERRLSFTSystem, SFTBatchInputs, TokenMaskedSFTTrainer
@@ -81,6 +89,58 @@ def _try_load_keyframe_au_crops(
     return crops.to(device)
 
 
+def rebuild_fold_targets(
+    records: Sequence[ECISRecord],
+    cfg: MERRLConfig,
+    guide: MAUMGGuide,
+    analyzer: ExpertDescriptionAnalyzer,
+) -> List[ECISRecord]:
+    reasoner = HIPReasoner(cfg, guide)
+    updated = []
+    for rec in records:
+        motion = motion_records_from_ecis(rec, analyzer)
+        target = reasoner.synthesize_chain(motion, gt_emotion=rec.fine_label, gt_aus=rec.gt_aus)
+        updated.append(replace(
+            rec, motion_supported_aus=sorted(reasoner.compute_motion_supported_aus(motion)),
+            activated_aus=target.activated_aus, target_response=target.serialize(),
+            question=build_qta_user_prompt(motion, dataset=rec.dataset, include_motion=False),
+            system_prompt=build_qta_system_prompt(),
+        ))
+    return updated
+
+
+def _encode_target(rec: ECISRecord, tokenizer: Any, max_seq_len: int):
+    prompt = f"{rec.system_prompt}\n\n{rec.question}\n"
+    response = rec.target_response
+    available = max_seq_len - EvidenceTokenLayout.build(0).prefix_length
+    if available < 2:
+        raise ValueError("The SFT context must fit the evidence prefix, instruction and response")
+    if tokenizer is None:
+        n_prompt = min(64, max(4, len(prompt.split())), available // 2)
+        n_resp = min(128, max(8, len(response.split())), available - n_prompt)
+        return list(range(101, 101 + n_prompt)), list(range(201, 201 + n_resp)), response
+
+    p_ids = list(tokenizer(prompt, add_special_tokens=True)["input_ids"])
+    r_ids = list(tokenizer(response, add_special_tokens=False)["input_ids"])
+    if len(p_ids) + len(r_ids) > available:
+        qta = parse_qta_response(response)
+        observations = qta.think.get("perception", {}).get("motion_observations", [])
+        retained = []
+        phases = set()
+        for row in observations:
+            if row["phase"] not in phases:
+                retained.append(row)
+                phases.add(row["phase"])
+        observations[:] = retained + [row for row in observations if row not in retained]
+        while len(p_ids) + len(r_ids) > available and len(observations) > 1:
+            observations.pop()
+            response = qta.serialize()
+            r_ids = list(tokenizer(response, add_special_tokens=False)["input_ids"])
+    if len(p_ids) + len(r_ids) > available:
+        raise ValueError(f"{rec.record_id}: complete HIP response exceeds the {max_seq_len}-token context")
+    return p_ids, r_ids, response
+
+
 def _record_to_sft_batch(
     rec: ECISRecord,
     tokenizer: object,
@@ -92,60 +152,18 @@ def _record_to_sft_batch(
     device: str,
     cfg: Optional[MERRLConfig] = None,
 ) -> SFTBatchInputs:
-    prompt_text = f"{rec.system_prompt}\n\n{rec.question}\n"
-    resp_text = rec.target_response
-
-    if tokenizer is not None and hasattr(tokenizer, "__call__"):
-        p_ids = list(tokenizer(prompt_text, add_special_tokens=True)["input_ids"])
-        try:
-            r_enc = tokenizer(
-                resp_text, add_special_tokens=False, return_offsets_mapping=True
-            )
-            r_ids = list(r_enc["input_ids"])
-            offsets = [tuple(x) for x in r_enc["offset_mapping"]]
-        except Exception:
-            r_ids = list(tokenizer(resp_text, add_special_tokens=False)["input_ids"])
-            offsets = None
-    else:
-        p_ids = [101 + (i % 1000) for i in range(min(64, max(4, len(prompt_text.split()))))]
-        r_ids = [201 + (i % 1000) for i in range(min(128, max(8, len(resp_text.split()))))]
-        offsets = None
-
-    budget = max(32, max_seq_len - 77)
-    p_ids = p_ids[: budget // 2]
-    r_ids = r_ids[: budget - len(p_ids)]
-    if offsets is not None:
-        offsets = offsets[: len(r_ids)]
-
+    p_ids, r_ids, resp_text = _encode_target(rec, tokenizer, max_seq_len)
     layout = EvidenceTokenLayout.build(n_instruction_tokens=len(p_ids))
-    partition = partition_sequence_tokens(
-        layout=layout,
-        response_text=resp_text,
-        response_token_offsets=offsets,
-        n_response_tokens=len(r_ids),
-    )
+    partition = partition_generated_tokens(layout, resp_text, torch.tensor(r_ids), tokenizer)
+    if not partition.emotion_answer_tokens:
+        raise ValueError(f"{rec.record_id}: missing answer emotion tokens")
 
     input_ids = torch.tensor([p_ids + r_ids], dtype=torch.long, device=device)
     response_labels = torch.tensor(
-        [[-100] * (77 + len(p_ids)) + r_ids], dtype=torch.long, device=device
+        [[-100] * layout.prefix_length + r_ids], dtype=torch.long, device=device
     )
 
-    roi_objs = [
-        PhaseROIMotionRecord(
-            phase=str(d.get("phase", "rise")),
-            roi=int(d.get("roi", 1)),
-            region_name=str(d.get("region_name", "")),
-            direction_deg=float(d.get("direction_deg", 0.0)),
-            direction_label=str(d.get("direction_label", "up")),
-            magnitude_px=float(d.get("magnitude_px", 0.0)),
-            magnitude_class=str(d.get("magnitude_class", "Micro")),
-            coherence=float(d.get("coherence", 0.0)),
-            coherence_label=str(d.get("coherence_label", "Low")),
-            below_gate=bool(d.get("below_gate", True)),
-            au_candidates=list(d.get("au_candidates", [])),
-        )
-        for d in rec.motion_records
-    ]
+    roi_objs = motion_records_from_ecis(rec, analyzer)
     flow_desc = analyzer.records_to_feature_tensor(roi_objs).unsqueeze(0).to(device)
 
     parsed_qta = parse_qta_response(resp_text)
@@ -153,11 +171,13 @@ def _record_to_sft_batch(
         canonical_au_code(a) or a
         for a in (rec.activated_aus or parsed_qta.activated_aus)
     ]
-    act_aus = [a for a in act_aus if a in ALL_19_AUS]
+    act_aus = list(dict.fromkeys(a for a in act_aus if a in ALL_19_AUS))
     au_idx_map = {a: i for i, a in enumerate(ALL_19_AUS)}
     active_indices = [au_idx_map[a] for a in act_aus]
 
     fine_name = rec.fine_label if rec.fine_label in ALL_FINE_EMOTIONS else "other"
+    if parsed_qta.predicted_emotion != fine_name:
+        raise ValueError(f"{rec.record_id}: target emotion differs from the ground-truth label")
     coarse_name = (
         rec.coarse_label
         if rec.coarse_label in COARSE_EMOTIONS
@@ -176,13 +196,13 @@ def _record_to_sft_batch(
     au_crops = _try_load_keyframe_au_crops(rec, cfg, n_keyframes, device)
     region_feats = None
     if au_crops is None:
+        if tokenizer is not None:
+            raise FileNotFoundError(f"{rec.record_id}: AU keyframes are required for SFT")
         region_feats = torch.zeros(
             (1, n_keyframes, len(ALL_19_AUS), feat_dim),
             dtype=torch.float32,
             device=device,
         )
-        for a_i in active_indices:
-            region_feats[0, :, a_i, :] = 0.25
 
     return SFTBatchInputs(
         input_ids=input_ids,
@@ -205,6 +225,29 @@ def _record_to_sft_batch(
         au_crops=au_crops,
         region_features=region_feats,
     )
+
+
+def build_sft_batches(
+    records: Sequence[ECISRecord],
+    tokenizer: Any,
+    maumg: MAUMGGuide,
+    analyzer: ExpertDescriptionAnalyzer,
+    cfg: MERRLConfig,
+    device: str,
+) -> Sequence[SFTBatchInputs]:
+    class RecordBatches(Sequence):
+        def __len__(self):
+            return len(records)
+
+        def __getitem__(self, index):
+            if isinstance(index, slice):
+                return [self[i] for i in range(*index.indices(len(self)))]
+            return _record_to_sft_batch(
+                records[index], tokenizer, maumg, analyzer, cfg.evidence.n_keyframes,
+                cfg.evidence.feature_dim, cfg.sft.max_seq_length, device, cfg,
+            )
+
+    return RecordBatches()
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -243,13 +286,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     records = load_ecis_jsonl(args.ecis_jsonl)
     if args.exclude_subject:
         records = [r for r in records if r.subject != args.exclude_subject]
-    records = [r for r in records if r.split == "train"]
+    records = [r for r in records if r.split == "train" and r.dataset.lower() not in {"dfme_test_a", "dfme_test_b"}]
     if not records:
         LOGGER.error("No training records selected from %s", args.ecis_jsonl)
         return 1
 
-    maumg = MAUMGGuide(cfg.maumg)
+    n_val = len(records) // 10
+    train = records[:-n_val] if n_val else records
+    val = records[-n_val:] if n_val else []
+    maumg = fit_ecis_priors(train, cfg, "sft_train")
     analyzer = ExpertDescriptionAnalyzer(cfg.evidence, maumg)
+    train = rebuild_fold_targets(train, cfg, maumg, analyzer)
+    val = rebuild_fold_targets(val, cfg, maumg, analyzer)
 
     if args.dry_run:
         backbone_model = None
@@ -283,31 +331,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         maumg=maumg,
         backbone_model=backbone_model,
         llm_hidden_dim=hidden_dim,
-    ).to(device)
+    ).place_heads(device)
 
-    batches = [
-        _record_to_sft_batch(
-            rec=r,
-            tokenizer=tokenizer,
-            maumg=maumg,
-            analyzer=analyzer,
-            n_keyframes=cfg.evidence.n_keyframes,
-            feat_dim=cfg.evidence.feature_dim,
-            max_seq_len=cfg.sft.max_seq_length,
-            device=device,
-            cfg=cfg,
-        )
-        for r in records
-    ]
-
-    n_val = max(1, len(batches) // 10) if len(batches) >= 10 else 0
-    train_b = batches[:-n_val] if n_val > 0 else batches
-    val_b = batches[-n_val:] if n_val > 0 else batches
+    train_b = build_sft_batches(train, tokenizer, maumg, analyzer, cfg, device)
+    val_b = build_sft_batches(val, tokenizer, maumg, analyzer, cfg, device) if val else None
 
     out_dir = Path(args.output)
     trainer = TokenMaskedSFTTrainer(system, cfg)
     summary = trainer.fit(train_b, val_batches=val_b, checkpoint_dir=out_dir)
     maumg.save(out_dir / "maumg_fold.json")
+    save_training_split(train, out_dir)
     (out_dir / "sft_summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )

@@ -1,13 +1,9 @@
 import torch
 import torch.nn as nn
-import timm
-import numpy as np
 import torchvision
-import torch.nn.functional as F
 
-import sys
 import os
-from thirdparty.DepthAnythingV2.depth_anything_v2.dpt import DepthAnythingV2
+from model.backbone.depth_adapter import depth_module, intermediate_features
 
 class DepthAnythingFeature(nn.Module):
     def __init__(self, encoder='vits', pretrained=True):
@@ -18,7 +14,7 @@ class DepthAnythingFeature(nn.Module):
             'vits': {'encoder': 'vits', 'features': 64, 'out_channels': [48, 96, 192, 384]}
         }
         self.encoder = encoder
-        depth_anything = DepthAnythingV2(**self.model_configs[encoder])
+        depth_anything = depth_module().DepthAnythingV2(**self.model_configs[encoder])
         if pretrained:
             pipeline_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
             default_ckpt = os.path.join(
@@ -29,7 +25,7 @@ class DepthAnythingFeature(nn.Module):
                 f'depth_anything_v2_{encoder}.pth',
             )
             if os.path.isfile(default_ckpt):
-                depth_anything.load_state_dict(torch.load(default_ckpt, map_location='cpu'))
+                depth_anything.load_state_dict(torch.load(default_ckpt, map_location='cpu', weights_only=True))
         self.depth_anything = depth_anything
 
 
@@ -39,7 +35,7 @@ class DepthAnythingFeature(nn.Module):
         patch_size = self.depth_anything.pretrained.patch_size
         patch_h, patch_w = h // patch_size, w // patch_size
 
-        out, path_1, path_2, path_3, path_4 = self.depth_anything.depth_head.forward(features, patch_h, patch_w, return_intermediate=True)
+        out, path_1, path_2, path_3, path_4 = intermediate_features(self.depth_anything.depth_head, features, patch_h, patch_w)
 
         return {'out': out, 'path_1':path_1, 'path_2':path_2, 'path_3':path_3, 'path_4':path_4, 'features':features}
 

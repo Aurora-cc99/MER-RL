@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
@@ -141,7 +142,7 @@ class HIPConfig:
     )
     credibility_weights: Tuple[float, float, float, float] = (0.40, 0.20, 0.30, 0.10)
     confidence_weights: Tuple[float, float, float, float] = (0.30, 0.30, 0.20, 0.20)
-    cfi_intervention: str = "anchor_zeroing"
+    cfi_intervention: str = "token_mask"
     enforce_token_causal_mask: bool = True
 
 
@@ -240,7 +241,7 @@ class RPGPOConfig:
     group_size: int = 4
     eps_clip: float = 0.20
     beta_kl: float = 0.01
-    beta_pref: float = 0.10
+    beta_cgpr: float = 0.10
     gamma_leak: float = 0.25
     learning_rate: float = 5e-6
     prompts_per_batch: int = 8
@@ -258,7 +259,7 @@ class CGPRConfig:
     enabled: bool = True
     learning_rate: float = 2e-6
     pairs_per_batch: int = 16
-    beta_pref: float = 0.10
+    beta_cgpr: float = 0.10
     gamma_m: float = 0.15
     total_steps: int = 400
     prioritize_shared_anchors: bool = True
@@ -411,14 +412,32 @@ def _apply_env_overrides(cfg: MERRLConfig, prefix: str = "MERRL_") -> None:
 
 def load_config(config_path: Optional[Path | str] = None) -> MERRLConfig:
     cfg = MERRLConfig()
+    raw = {}
     target = Path(config_path) if config_path else DEFAULT_CONFIG_PATH
     if target.is_file():
         import yaml
 
         raw = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
-        if isinstance(raw, dict):
-            _merge_dataclass(cfg, raw)
+        if not isinstance(raw, dict):
+            raise ValueError("Expected a mapping in the configuration file")
+        _merge_dataclass(cfg, raw)
     _apply_env_overrides(cfg)
+    for left, right, key in (
+        ("rpgpo", "cgpr", "beta_cgpr"),
+        ("hip", "reward", "tau_cfi"),
+        ("hip", "reward", "tau_p_to_m"),
+    ):
+        sections = (left, right)
+        overrides = [name for name in sections if f"MERRL_{name}__{key}".upper() in os.environ]
+        configured = [name for name in sections if key in raw.get(name, {})]
+        values = {getattr(getattr(cfg, name), key) for name in (overrides or configured or sections)}
+        if len(values) != 1:
+            raise ValueError(f"{left} and {right} must share {key}")
+        value = values.pop()
+        if not math.isfinite(value) or not (value > 0 if key == "beta_cgpr" else 0 <= value <= 1):
+            raise ValueError(f"Invalid {key}: {value}")
+        for name in sections:
+            setattr(getattr(cfg, name), key, value)
     return cfg
 
 

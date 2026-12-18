@@ -396,7 +396,7 @@ class TestMERRLSuite(unittest.TestCase):
             )
             for i, bd in enumerate(grp_eval.breakdowns)
         ]
-        _, _, adv = compute_stage_preference_advantages(trajs, beta_pref=0.1)
+        _, _, adv = compute_stage_preference_advantages(trajs, beta_cgpr=0.1)
         for l_idx in range(6):
             self.assertAlmostEqual(float(adv[:, l_idx].sum()), 0.0, places=10)
             self.assertTrue(np.all(np.abs(adv[:, l_idx]) < 1.0))
@@ -446,18 +446,22 @@ class TestMERRLSuite(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            rc = loso_main(
-                [
-                    "--config", str(yaml_path),
-                    "--protocol", "loso",
-                    "--dataset", "casme2",
-                    "--task-classes", "3class",
-                    "--dry-run",
-                    "--max-folds", "1",
-                    "--output", str(out_dir),
-                ]
-            )
-            self.assertEqual(rc, 0)
+            from unittest.mock import patch
+
+            fold_args = [
+                "--config", str(yaml_path),
+                "--protocol", "loso",
+                "--dataset", "casme2",
+                "--task-classes", "3class",
+                "--dry-run",
+                "--max-folds", "1",
+                "--output", str(out_dir),
+            ]
+            self.assertEqual(loso_main(fold_args), 0)
+            with patch("scripts.loso_launcher.build_policy_and_reference_systems", side_effect=AssertionError):
+                self.assertEqual(loso_main(fold_args), 0)
+            with self.assertRaisesRegex(ValueError, "Checkpoint does not match"):
+                loso_main(fold_args + ["--no-cgpr"])
             pooled_file = out_dir / "pooled_metrics.json"
             self.assertTrue(pooled_file.is_file())
             pooled = json.loads(pooled_file.read_text(encoding="utf-8"))
@@ -470,6 +474,7 @@ class TestMERRLSuite(unittest.TestCase):
             self.assertEqual(
                 cli_main(
                     [
+                        "--config", str(yaml_path),
                         "run",
                         "--clip", str(clip_test_dir),
                         "--dataset", "casme2",

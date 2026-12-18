@@ -8,7 +8,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import numpy as np
 
 from ..config import MAUMGConfig
-from ..schemas import ADJUDICATED_EMOTIONS, ALL_FINE_EMOTIONS, MESample
+from ..schemas import ADJUDICATED_EMOTIONS, MESample
 from .au_anatomy import (
     ALL_19_AUS,
     AU_ANTAGONISTS,
@@ -33,7 +33,7 @@ EMOTION_COARSE_MAP: Dict[str, str] = {
 COARSE_CANDIDATES: Dict[str, Tuple[str, ...]] = {
     "positive": ("happiness",),
     "surprise": ("surprise",),
-    "negative": ("anger", "disgust", "sadness", "fear", "contempt", "repression"),
+    "negative": tuple(e for e in ADJUDICATED_EMOTIONS if EMOTION_COARSE_MAP[e] == "negative"),
 }
 
 EMOTION_PROTOTYPES: Dict[str, Tuple[str, ...]] = {
@@ -200,8 +200,9 @@ class MAUMGGuide:
         co_counts = np.zeros((n_au, n_au), dtype=np.float64)
         au_totals = np.zeros(n_au, dtype=np.float64)
 
-        valid_samples = 0
         for sample in train_samples:
+            if cfg.fold_isolated and sample.split.lower() != "train":
+                raise ValueError(f"Non-training sample in MAUMG fold {fold_name}: {sample.sample_id}")
             emo = (sample.fine_label or "").strip().lower()
             sample_aus = {
                 code
@@ -210,7 +211,6 @@ class MAUMGGuide:
                 if code in au_idx
             }
             if sample_aus:
-                valid_samples += 1
                 indices = [au_idx[a] for a in sample_aus]
                 for i in indices:
                     au_totals[i] += 1.0
@@ -232,7 +232,7 @@ class MAUMGGuide:
                     emp_p = (emo_au_counts[emo][au] + laplace_prior_weight * prior_p) / (
                         n_e + laplace_prior_weight
                     )
-                    p_table[emo][au] = round(float(emp_p), 4)
+                    p_table[emo][au] = float(emp_p)
                 else:
                     p_table[emo][au] = prior_p
 
@@ -250,8 +250,7 @@ class MAUMGGuide:
             fold_name=fold_name,
             n_train_samples=len(train_samples),
         )
-        if valid_samples > 0 and float(f_pop.sum()) > 0:
-            guide.co_occurrence_prior = 0.7 * f_pop + 0.3 * guide._default_co_occurrence_matrix()
+        guide.co_occurrence_prior = f_pop
 
         edge_prior = guide._default_au_edge_prior()
         for i, u in enumerate(ALL_19_AUS):
@@ -270,12 +269,8 @@ class MAUMGGuide:
                 code = canonical_au_code(au)
                 if code in guide.tau_mag and len(mags) >= 5:
                     arr = np.asarray(mags, dtype=np.float64)
-                    guide.tau_mag[code] = round(
-                        float(np.clip(np.percentile(arr, 20), 0.15, 0.35)), 4
-                    )
-                    guide.tau_sat[code] = round(
-                        float(np.clip(np.percentile(arr, 85), 0.40, 1.20)), 4
-                    )
+                    guide.tau_mag[code] = float(np.clip(np.percentile(arr, 20), 0.15, 0.35))
+                    guide.tau_sat[code] = float(np.clip(np.percentile(arr, 85), 0.40, 1.20))
         return guide
 
     def prob(self, au: str, emotion: str) -> float:
@@ -288,7 +283,7 @@ class MAUMGGuide:
         emo = (emotion or "").strip().lower()
         probs = self.p_au_given_emo.get(emo, {})
         max_p = max(probs.values()) if probs else 1.0
-        return round(float(p / max(max_p, 1e-6)), 4)
+        return float(p / max(max_p, 1e-6))
 
     def partition(self, emotion: str) -> Tuple[Set[str], Set[str], Set[str]]:
         emo = (emotion or "").strip().lower()
@@ -388,6 +383,8 @@ class MAUMGGuide:
             "p_au_given_emo": self.p_au_given_emo,
             "tau_mag": self.tau_mag,
             "tau_sat": self.tau_sat,
+            "co_occurrence_prior": self.co_occurrence_prior.tolist(),
+            "au_edge_prior": [[u, v, float(w)] for (u, v), w in self.au_edge_prior.items()],
         }
         target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         return target
@@ -395,8 +392,15 @@ class MAUMGGuide:
     @classmethod
     def load(cls, path: Path | str, config: Optional[MAUMGConfig] = None) -> "MAUMGGuide":
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        co_occurrence = payload.get("co_occurrence_prior")
+        if co_occurrence is not None:
+            co_occurrence = np.asarray(co_occurrence, dtype=np.float32)
+            if co_occurrence.shape != (len(ALL_19_AUS), len(ALL_19_AUS)):
+                raise ValueError("Expected a 19 x 19 AU co-occurrence matrix")
         return cls(
             config=config or MAUMGConfig(),
+            co_occurrence_prior=co_occurrence,
+            au_edge_prior={(u, v): float(w) for u, v, w in payload.get("au_edge_prior", [])},
             p_au_given_emo=payload.get("p_au_given_emo", {}),
             tau_mag=payload.get("tau_mag", dict(DEFAULT_TAU_MAG)),
             tau_sat=payload.get("tau_sat", dict(DEFAULT_TAU_SAT)),

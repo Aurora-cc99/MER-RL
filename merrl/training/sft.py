@@ -16,14 +16,17 @@ from ..evidence.expert_description import ExpertDescriptionModule
 from ..evidence.expert_graph import ExpertGraph, ExpertGraphOutput
 from ..evidence.projectors import DualChannelProjector, EvidenceTokenLayout
 from ..hip.causal_mask import (
+    NEG_INF,
     IncrementalHIPMaskTracker,
     SequenceTokenPartition,
     build_token_causal_mask,
     compute_differentiable_causal_loss,
+    evaluate_counterfactual_drops,
 )
-from ..hip.layers import HIPReasoner, SampleAdaptedDAG
+from ..hip.layers import HIPChainArtifacts, HIPReasoner, SampleAdaptedDAG
 from ..knowledge.au_anatomy import ALL_19_AUS
 from ..knowledge.maumg import MAUMGGuide
+from ..schemas import PhaseROIMotionRecord
 
 LOGGER = logging.getLogger(__name__)
 
@@ -34,8 +37,10 @@ def _inject_4d_self_attention_mask(
     mask_4d: torch.Tensor,
 ) -> Iterator[None]:
     handles: List[Any] = []
+    applied = False
 
     def _pre_hook(_module: nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
+        nonlocal applied
         if "attention_mask" in kwargs:
             new_kwargs = dict(kwargs)
             cur_mask = kwargs.get("attention_mask")
@@ -57,6 +62,7 @@ def _inject_4d_self_attention_mask(
                 device=target_dev,
                 dtype=target_dtype,
             )
+            applied = True
             return args, new_kwargs
         return None
 
@@ -67,9 +73,16 @@ def _inject_4d_self_attention_mask(
                 handles.append(mod.register_forward_pre_hook(_pre_hook, with_kwargs=True))
             except TypeError:
                 pass
+    checkpointed = [m for m in backbone.modules() if getattr(m, "gradient_checkpointing", False) is True]
     try:
+        for module in checkpointed:
+            module.gradient_checkpointing = False
         yield
+        if not applied:
+            raise RuntimeError("Backbone rejected the HIP mask and has no compatible self-attention hook")
     finally:
+        for module in checkpointed:
+            module.gradient_checkpointing = True
         for h in handles:
             h.remove()
 
@@ -145,6 +158,12 @@ class MERRLSFTSystem(nn.Module):
                 self.llm_hidden_dim, self.vocab_size, bias=False
             )
 
+    def place_heads(self, device: str | torch.device) -> MERRLSFTSystem:
+        for module in self.children():
+            if module is not self.backbone:
+                module.to(device)
+        return self
+
     def embed_text_tokens(self, token_ids: torch.Tensor) -> torch.Tensor:
         if self.backbone is not None:
             embed_fn = self.backbone.get_input_embeddings()
@@ -192,6 +211,8 @@ class MERRLSFTSystem(nn.Module):
                     use_cache=False,
                     **extra_kw,
                 )
+            except torch.cuda.OutOfMemoryError:
+                raise
             except (ValueError, RuntimeError, TypeError, IndexError):
                 pad_2d = torch.ones(
                     inputs_embeds.shape[:2],
@@ -199,24 +220,18 @@ class MERRLSFTSystem(nn.Module):
                     device=inputs_embeds.device,
                 )
                 with _inject_4d_self_attention_mask(self.backbone, mask_cast):
-                    try:
-                        out = self.backbone(
-                            inputs_embeds=inputs_embeds,
-                            attention_mask=pad_2d,
-                            use_cache=False,
-                            **extra_kw,
-                        )
-                    except TypeError:
-                        out = self.backbone(
-                            inputs_embeds=inputs_embeds,
-                            attention_mask=pad_2d,
-                            use_cache=False,
-                        )
+                    out = self.backbone(
+                        inputs_embeds=inputs_embeds,
+                        attention_mask=pad_2d,
+                        use_cache=False,
+                        **extra_kw,
+                    )
             if not return_hidden_states:
                 return out.logits
             hidden_tuple = getattr(out, "hidden_states", None)
-            last_h = hidden_tuple[-1] if hidden_tuple else inputs_embeds
-            return out.logits, last_h
+            if not hidden_tuple:
+                raise RuntimeError("The AU graph requires masked hidden states from the backbone")
+            return out.logits, hidden_tuple[-1]
 
         assert self._tiny_attn is not None and self._tiny_vocab_head is not None
         num_heads = self._tiny_attn.num_heads
@@ -244,7 +259,7 @@ class MERRLSFTSystem(nn.Module):
         labels: torch.Tensor,
     ) -> torch.Tensor:
         shift_logits = logits[:, :-1, :].float()
-        shift_labels = labels[:, 1:]
+        shift_labels = labels[:, 1:].to(shift_logits.device)
         valid_mask = (shift_labels != -100).float()
         token_ce = F.cross_entropy(
             shift_logits.reshape(-1, shift_logits.shape[-1]),
@@ -263,6 +278,7 @@ class MERRLSFTSystem(nn.Module):
         partition: SequenceTokenPartition,
         motion_supported_aus: Set[str],
         activated_aus: Set[str],
+        temperature: float = 1.0,
     ) -> torch.Tensor:
         device = evidence_tokens.device
         text_ids = torch.cat([prompt_ids, completion_ids], dim=1)
@@ -280,16 +296,18 @@ class MERRLSFTSystem(nn.Module):
         else:
             t_len = full_embeds.shape[1]
             m_causal = torch.triu(
-                torch.full((t_len, t_len), -1e4, device=device), diagonal=1
+                torch.full((t_len, t_len), NEG_INF, device=device), diagonal=1
             ).view(1, 1, t_len, t_len)
 
         logits = self.forward_mllm_with_mask(full_embeds, m_causal)
         prefix_len = evidence_tokens.shape[1] + prompt_ids.shape[1]
         resp_len = completion_ids.shape[1]
         pred_logits = logits[0, prefix_len - 1 : prefix_len + resp_len - 1, :].float()
+        if temperature > 1e-4:
+            pred_logits = pred_logits / float(temperature)
         log_probs = F.log_softmax(pred_logits, dim=-1)
-        gathered = log_probs.gather(-1, completion_ids[0].unsqueeze(-1)).squeeze(-1)
-        return gathered
+        target = completion_ids[0].to(log_probs.device).unsqueeze(-1)
+        return log_probs.gather(-1, target).squeeze(-1).to(device)
 
     @torch.no_grad()
     def generate_with_token_causal_mask(
@@ -316,7 +334,7 @@ class MERRLSFTSystem(nn.Module):
         prefix_total = cur_embeds.shape[1]
 
         cur_mask = torch.triu(
-            torch.full((prefix_total, prefix_total), -1e4, device=device, dtype=torch.float32),
+            torch.full((prefix_total, prefix_total), NEG_INF, device=device, dtype=torch.float32),
             diagonal=1,
         ).view(1, 1, prefix_total, prefix_total)
 
@@ -330,29 +348,29 @@ class MERRLSFTSystem(nn.Module):
         for _ in range(max(1, int(max_new_tokens))):
             logits = self.forward_mllm_with_mask(cur_embeds, cur_mask)
             next_logits = logits[0, -1, :].float()
-            log_probs = F.log_softmax(next_logits, dim=-1)
-
             if temperature > 1e-4:
-                scaled = next_logits / float(temperature)
-                probs = torch.softmax(scaled, dim=-1)
+                next_logits = next_logits / float(temperature)
+                probs = torch.softmax(next_logits, dim=-1)
                 next_tok = int(torch.multinomial(probs, num_samples=1).item())
             else:
                 next_tok = int(torch.argmax(next_logits).item())
 
-            tok_lp = float(log_probs[next_tok].item())
+            tok_lp = float(F.log_softmax(next_logits, dim=-1)[next_tok].item())
             piece = (
                 tokenizer.decode([next_tok], skip_special_tokens=False)
                 if tokenizer is not None and hasattr(tokenizer, "decode")
                 else f" tok{next_tok}"
             )
             new_row = tracker.step_token(piece, device=device, dtype=torch.float32)
+            if not self.config.hip.enforce_token_causal_mask:
+                new_row.zero_()
 
             gen_ids.append(next_tok)
             gen_lps.append(tok_lp)
             gen_layers.append(tracker.token_layers[-1])
 
             t_prev = cur_mask.shape[-1]
-            right_col = torch.full((1, 1, t_prev, 1), -1e4, device=device, dtype=torch.float32)
+            right_col = torch.full((1, 1, t_prev, 1), NEG_INF, device=device, dtype=torch.float32)
             top_padded = torch.cat([cur_mask, right_col], dim=-1)
             cur_mask = torch.cat([top_padded, new_row], dim=-2)
 
@@ -368,11 +386,80 @@ class MERRLSFTSystem(nn.Module):
         comp_ids = torch.tensor([gen_ids], dtype=torch.long, device=device)
         lp_tensor = torch.tensor(gen_lps, dtype=torch.float32, device=device)
         decoded = (
-            tokenizer.decode(gen_ids, skip_special_tokens=True)
+            tokenizer.decode(gen_ids[:-1] if gen_ids[-1] == eos_token_id else gen_ids, skip_special_tokens=False)
             if tokenizer is not None and hasattr(tokenizer, "decode")
             else tracker.generated_text
         )
         return decoded, comp_ids, gen_layers, lp_tensor
+
+    def adapted_dag(
+        self,
+        masked_hidden: torch.Tensor,
+        partition: SequenceTokenPartition,
+        active_aus: Sequence[str],
+        emotion: str,
+        w_prior: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if not partition.emotion_answer_tokens:
+            raise ValueError("Missing target emotion tokens in the answer")
+        nodes = []
+        for au in active_aus:
+            state = masked_hidden[0, partition.layout.static_index_by_au[au]]
+            dynamic = partition.layout.dynamic_indices_by_au.get(au, [])
+            if dynamic:
+                state = (state + masked_hidden[0, dynamic].mean(dim=0)) * 0.5
+            nodes.append(state)
+        nodes.append(masked_hidden[0, partition.emotion_answer_tokens].mean(dim=0))
+        if w_prior is None:
+            w_prior = torch.from_numpy(self.maumg.build_dag_prior_matrix(active_aus, emotion))
+        weight = self.dag_adapter.u_q.weight
+        return self.dag_adapter(torch.stack(nodes).to(weight), w_prior.to(weight))
+
+    @torch.no_grad()
+    def verify_generated_response(
+        self,
+        evidence_tokens: torch.Tensor,
+        prompt_ids: torch.Tensor,
+        completion_ids: torch.Tensor,
+        partition: SequenceTokenPartition,
+        motion_records: Sequence[PhaseROIMotionRecord],
+        motion_supported_aus: Set[str],
+        activated_aus: Set[str],
+        route: str,
+        path: Sequence[str],
+        emotion: str,
+    ) -> HIPChainArtifacts:
+        if not partition.emotion_answer_tokens:
+            raise ValueError("Cannot locate the emotion tokens in the generated answer")
+        if len(path) > 3 or len(set(path)) != len(path) or not set(path).issubset(ALL_19_AUS):
+            raise ValueError("A reported path must contain at most three distinct supported AU identifiers")
+        device = evidence_tokens.device
+        text_ids = torch.cat([prompt_ids, completion_ids], dim=1)
+        text_embeds = self.embed_text_tokens(text_ids)
+        full_embeds = torch.cat([evidence_tokens.to(text_embeds.dtype), text_embeds], dim=1)
+        padding = text_ids.new_zeros((1, evidence_tokens.shape[1]))
+        full_ids = torch.cat([padding, text_ids], dim=1)
+        mask = build_token_causal_mask(partition, motion_supported_aus, activated_aus, device=device)
+        active = [a for a in ALL_19_AUS if a in activated_aus]
+        adapted_w = None
+
+        def score(masks, embeddings):
+            nonlocal adapted_w
+            logits, hidden = self.forward_mllm_with_mask(embeddings, masks, return_hidden_states=True)
+            graph, _ = self.adapted_dag(hidden[:1], partition, active, route)
+            adapted_w = graph.float().cpu().numpy()
+            return logits
+
+        _, deltas = evaluate_counterfactual_drops(
+            forward_logits_fn=score, input_ids=full_ids, partition=partition,
+            m_causal=mask, path_aus=path, maumg=self.maumg, emotion=emotion,
+            intervention=self.config.hip.cfi_intervention, inputs_embeds=full_embeds,
+            inactive_aus=set(ALL_19_AUS) - set(active),
+        )
+        return self._hip_reasoner.run_full(
+            motion_records, counterfactual_drops={au: v.item() for au, v in deltas.items()},
+            adapted_w=adapted_w, reported_path=path, reported_emotion=emotion,
+        )
 
     def compute_sample_losses(
         self,
@@ -381,7 +468,7 @@ class MERRLSFTSystem(nn.Module):
         sft_cfg: SFTConfig = self.config.sft
         device = item.flow_descriptors.device
 
-        evidence_tokens, graph_out, p_static, flow_preds = self.encode_evidence_prefix(
+        evidence_tokens, graph_out, _, flow_preds = self.encode_evidence_prefix(
             flow_descriptors=item.flow_descriptors,
             au_crops=item.au_crops,
             region_features=item.region_features,
@@ -406,16 +493,24 @@ class MERRLSFTSystem(nn.Module):
         else:
             t_len = full_embeds.shape[1]
             m_causal = torch.triu(
-                torch.full((t_len, t_len), -1e4, device=device), diagonal=1
+                torch.full((t_len, t_len), NEG_INF, device=device), diagonal=1
             ).view(1, 1, t_len, t_len)
 
-        logits, masked_hidden = self.forward_mllm_with_mask(
-            full_embeds, m_causal, return_hidden_states=True
+        use_path = (
+            sft_cfg.enable_causal_loss
+            and bool(item.active_au_indices)
+            and item.fine_emotion_name != "other"
         )
+        if use_path:
+            logits, masked_hidden = self.forward_mllm_with_mask(
+                full_embeds, m_causal, return_hidden_states=True
+            )
+        else:
+            logits = self.forward_mllm_with_mask(full_embeds, m_causal)
 
         zero = torch.zeros((), device=device, dtype=torch.float32)
         loss_lm = (
-            self.compute_length_normalized_lm_loss(logits, item.response_labels)
+            self.compute_length_normalized_lm_loss(logits, item.response_labels).to(device)
             if sft_cfg.enable_lm_loss
             else zero
         )
@@ -430,36 +525,17 @@ class MERRLSFTSystem(nn.Module):
             else zero
         )
 
-        if sft_cfg.enable_causal_loss and item.active_au_indices:
+        if use_path:
             active_au_names = [ALL_19_AUS[i] for i in item.active_au_indices]
-            au_node_list: List[torch.Tensor] = []
-            for a_idx, au_name in zip(item.active_au_indices, active_au_names):
-                h_static_u = masked_hidden[0, a_idx, :]
-                dyn_cols = item.partition.layout.dynamic_indices_by_au.get(au_name, [])
-                if dyn_cols:
-                    h_dyn_u = masked_hidden[0, dyn_cols, :].mean(dim=0)
-                    f_u = 0.5 * (h_static_u + h_dyn_u)
-                else:
-                    f_u = h_static_u
-                au_node_list.append(f_u)
-            au_node_states = torch.stack(au_node_list, dim=0)
-
-            emo_cols = [
-                c for c in item.partition.emotion_answer_tokens if c < masked_hidden.shape[1]
-            ]
-            if emo_cols:
-                emo_node_state = masked_hidden[0, emo_cols, :].mean(dim=0, keepdim=True)
-            else:
-                emo_node_state = au_node_states.mean(dim=0, keepdim=True)
-            node_states = torch.cat([au_node_states, emo_node_state], dim=0)
-            w_adapted, h_w = self.dag_adapter(node_states, item.w_prior)
+            w_adapted, h_w = self.adapted_dag(
+                masked_hidden, item.partition, active_au_names, item.fine_emotion_name, item.w_prior
+            )
 
             with torch.no_grad():
                 w_np = w_adapted.detach().cpu().float().numpy()
-                selected_path = self._hip_reasoner._select_best_causal_path(
+                effective_path = self._hip_reasoner._select_best_causal_path(
                     active_au_names, item.fine_emotion_name, w_np
                 )
-                effective_path = selected_path if selected_path else list(item.path_aus)
 
             dir_fit_tensors = {
                 au: self.expert_desc.differentiable_au_direction_fit(flow_preds, au)
@@ -505,21 +581,46 @@ class MERRLSFTSystem(nn.Module):
         total = loss_lm + loss_au + loss_emo + lam_s * (loss_flow + loss_causal)
 
         metrics = {
+            **aux_stats,
             "loss_total": float(total.detach().item()),
             "loss_lm": float(loss_lm.detach().item()),
             "loss_au": float(loss_au.detach().item()),
             "loss_emo": float(loss_emo.detach().item()),
             "loss_flow": float(loss_flow.detach().item()),
-            **aux_stats,
             **causal_stats,
         }
         return total, metrics
+
+    def save_evidence_heads(self, directory: Path | str) -> None:
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "expert_graph": self.expert_graph.state_dict(),
+                "expert_desc": self.expert_desc.state_dict(),
+                "projector": self.projector.state_dict(),
+                "dag_adapter": self.dag_adapter.state_dict(),
+                **(
+                    {
+                        "tiny_embed": self._tiny_embed.state_dict(),
+                        "tiny_attn": self._tiny_attn.state_dict(),
+                        "tiny_vocab_head": self._tiny_vocab_head.state_dict(),
+                    }
+                    if self.backbone is None
+                    and self._tiny_embed is not None
+                    and self._tiny_attn is not None
+                    and self._tiny_vocab_head is not None
+                    else {}
+                ),
+            },
+            directory / "evidence_and_hip_heads.pt",
+        )
 
     def load_evidence_heads(self, checkpoint_dir: Path | str) -> None:
         pt_file = Path(checkpoint_dir) / "evidence_and_hip_heads.pt"
         if not pt_file.is_file():
             raise FileNotFoundError(f"Evidence heads checkpoint not found: {pt_file}")
-        state = torch.load(str(pt_file), map_location="cpu")
+        state = torch.load(str(pt_file), map_location="cpu", weights_only=True)
         self.expert_graph.load_state_dict(state["expert_graph"], strict=False)
         self.expert_desc.load_state_dict(state["expert_desc"], strict=False)
         self.projector.load_state_dict(state["projector"], strict=False)
@@ -553,7 +654,7 @@ class TokenMaskedSFTTrainer:
         floor = float(self.sft_cfg.min_learning_rate)
         if step < warmup:
             return peak * float(step + 1) / float(warmup)
-        progress = float(step - warmup) / float(max(1, total_steps - warmup))
+        progress = float(step + 1 - warmup) / float(max(1, total_steps - warmup))
         progress = min(1.0, max(0.0, progress))
         return floor + 0.5 * (peak - floor) * (1.0 + math.cos(math.pi * progress))
 
@@ -568,14 +669,15 @@ class TokenMaskedSFTTrainer:
         total_steps: int,
     ) -> Tuple[int, Dict[str, float]]:
         self.system.train()
-        accum = max(1, int(self.sft_cfg.grad_accum_steps))
+        accum = self._examples_per_update()
         self.optimizer.zero_grad()
         agg: Dict[str, float] = {}
         n_items = 0
 
         for idx, item in enumerate(batches):
             loss, stats = self.system.compute_sample_losses(item)
-            (loss / float(accum)).backward()
+            in_update = min(accum, len(batches) - idx // accum * accum)
+            (loss / in_update).backward()
             n_items += 1
             for k, v in stats.items():
                 agg[k] = agg.get(k, 0.0) + float(v)
@@ -605,6 +707,9 @@ class TokenMaskedSFTTrainer:
         n = max(1, len(val_batches))
         return {k: round(v / n, 5) for k, v in agg.items()}
 
+    def _examples_per_update(self) -> int:
+        return max(1, int(self.sft_cfg.per_device_batch_size)) * max(1, int(self.sft_cfg.grad_accum_steps))
+
     def fit(
         self,
         train_batches: Sequence[SFTBatchInputs],
@@ -612,7 +717,7 @@ class TokenMaskedSFTTrainer:
         checkpoint_dir: Optional[Path] = None,
     ) -> Dict[str, Any]:
         epochs = max(1, int(self.sft_cfg.epochs))
-        accum = max(1, int(self.sft_cfg.grad_accum_steps))
+        accum = self._examples_per_update()
         steps_per_epoch = max(1, math.ceil(len(train_batches) / accum))
         total_steps = epochs * steps_per_epoch
 
@@ -652,27 +757,7 @@ class TokenMaskedSFTTrainer:
 
     def save_checkpoint(self, directory: Path) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {
-                "expert_graph": self.system.expert_graph.state_dict(),
-                "expert_desc": self.system.expert_desc.state_dict(),
-                "projector": self.system.projector.state_dict(),
-                "dag_adapter": self.system.dag_adapter.state_dict(),
-                **(
-                    {
-                        "tiny_embed": self.system._tiny_embed.state_dict(),
-                        "tiny_attn": self.system._tiny_attn.state_dict(),
-                        "tiny_vocab_head": self.system._tiny_vocab_head.state_dict(),
-                    }
-                    if self.system.backbone is None
-                    and self.system._tiny_embed is not None
-                    and self.system._tiny_attn is not None
-                    and self.system._tiny_vocab_head is not None
-                    else {}
-                ),
-            },
-            directory / "evidence_and_hip_heads.pt",
-        )
+        self.system.save_evidence_heads(directory)
         if self.system.backbone is not None and hasattr(self.system.backbone, "save_pretrained"):
             self.system.backbone.save_pretrained(str(directory / "lora_adapter"))
         return directory
